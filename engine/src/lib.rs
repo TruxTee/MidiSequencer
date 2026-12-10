@@ -1,7 +1,13 @@
+pub mod console;
 pub mod control;
+pub mod keys;
+pub mod library;
 pub mod midi;
-pub mod pattern;
+pub mod model;
 pub mod ports;
+pub mod presets;
+pub mod remote;
+pub mod screen;
 pub mod sequencer;
 pub mod state;
-pub mod surface;
+pub mod ui;

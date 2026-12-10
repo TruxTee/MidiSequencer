@@ -1,0 +1,1270 @@
+//! The application: project, presets, library and playback, driven by keys and the controller,
+//! drawn as a text screen. Pure logic plus rendering: no I/O; files to write are handed out.
+
+use crate::control::{Control, Feedback, Transport, ENCODERS};
+use crate::keys::{self, KeyEvent, KeyKind};
+use crate::library::{self, Library, Row};
+use crate::model::{
+    clip_name, next_name, note_name, Cell, Chain, Kind, Loop, Page, Pattern, Project, ScaleKind, SlotRef, Song,
+    MAX_LOOPS, NAME_MAX, SLOTS, STEPS,
+};
+use crate::presets::{self, value_label, CcMode, Param, Presets, Value, OCTAVE_MAX, OCTAVE_MIN};
+use crate::screen::{Screen, BLACK, BLUE, BRIGHT, CYAN, GREEN, RED, WHITE, YELLOW};
+use crate::sequencer::{Event, Sequencer, Source};
+use crate::state::State;
+use std::path::PathBuf;
+
+const DRAWER_NS: u64 = 2_000_000_000;
+const ENTRY_MAX: usize = 12;
+/// Octave range a pitch can reach with encoders.
+const ENC_OCTAVE_MIN: i16 = -4;
+const ENC_OCTAVE_MAX: i16 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Home,
+    Manager(Kind),
+    Library(Kind),
+    Loops,
+    Step,
+    Chain,
+    Song,
+}
+
+#[derive(Clone, Debug)]
+enum Clip {
+    Pattern(Pattern),
+    Chain(Chain),
+    Song(Song),
+}
+
+impl Clip {
+    fn kind(&self) -> Kind {
+        match self {
+            Clip::Pattern(_) => Kind::Pattern,
+            Clip::Chain(_) => Kind::Chain,
+            Clip::Song(_) => Kind::Song,
+        }
+    }
+    fn name(&self) -> &str {
+        match self {
+            Clip::Pattern(p) => &p.name,
+            Clip::Chain(c) => &c.name,
+            Clip::Song(s) => &s.name,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NameHow {
+    New,
+    Rename,
+    Paste,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Purpose {
+    Name { kind: Kind, at: SlotRef, how: NameHow },
+    LoopName,
+    LoopLength,
+    PatternLength,
+    Tempo,
+    Value(Param),
+}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    purpose: Purpose,
+    text: String,
+}
+
+fn kind_index(k: Kind) -> usize {
+    match k {
+        Kind::Pattern => 0,
+        Kind::Chain => 1,
+        Kind::Song => 2,
+    }
+}
+
+pub struct App {
+    pub project: Project,
+    pub presets: Presets,
+    pub seq: Sequencer,
+    pub library: Library,
+    /// Project or presets changed: autosave should run.
+    pub dirty: bool,
+    /// Library files to write, taken by the caller.
+    pub writes: Vec<(PathBuf, Vec<u8>)>,
+    pub view: View,
+    cursor: [SlotRef; 3],
+    /// The slot opened with F8 (pattern for the loop list and step mode, or chain, or song).
+    edit: SlotRef,
+    loop_sel: usize,
+    list_sel: usize,
+    clip: Option<Clip>,
+    entry: Option<Entry>,
+    message: String,
+    message_err: bool,
+    blockers: Vec<String>,
+    pub param: Param,
+    drawer_until: u64,
+    shift: bool,
+    del_held: bool,
+    wide: bool,
+    repeats: u32,
+}
+
+impl App {
+    pub fn new(state: State, seq: Sequencer, library: Library) -> App {
+        let mut app = App {
+            project: state.project,
+            presets: state.presets,
+            seq,
+            library,
+            dirty: false,
+            writes: Vec::new(),
+            view: View::Home,
+            cursor: [SlotRef::FIRST; 3],
+            edit: SlotRef::FIRST,
+            loop_sel: 0,
+            list_sel: 0,
+            clip: None,
+            entry: None,
+            message: String::new(),
+            message_err: false,
+            blockers: Vec::new(),
+            param: Param::On,
+            drawer_until: 0,
+            shift: false,
+            del_held: false,
+            wide: false,
+            repeats: 0,
+        };
+        app.seq.set_tempo(app.project.tempo_milli);
+        app.sync(0, &mut |_, _| {});
+        app
+    }
+
+    pub fn state(&self) -> State {
+        State { project: self.project.clone(), presets: self.presets.clone() }
+    }
+
+    fn ok(&mut self, m: impl Into<String>) {
+        self.message = m.into();
+        self.message_err = false;
+    }
+
+    fn err(&mut self, m: impl Into<String>) {
+        self.message = m.into();
+        self.message_err = true;
+    }
+
+    /// Points playback at what the screen shows: the pattern being edited, or the song in focus.
+    fn sync(&mut self, now: u64, out: &mut impl FnMut(u64, Event)) {
+        let want = match self.view {
+            View::Loops | View::Step => Source::Pattern(self.edit),
+            _ => Source::Song(self.project.focus.song),
+        };
+        if want != self.seq.source() {
+            self.seq.set_source(want, &self.project, now, out);
+        } else {
+            self.seq.rebuild(&self.project);
+        }
+    }
+
+    fn edited_pattern(&self) -> Option<&Pattern> {
+        self.project.patterns.get(self.edit)
+    }
+
+    fn edited_loop_mut(&mut self) -> Option<&mut Loop> {
+        let i = self.loop_sel;
+        self.project.patterns.get_mut(self.edit)?.loops.get_mut(i)
+    }
+
+    // ---------------------------------------------------------------- keys
+
+    pub fn key(&mut self, ev: KeyEvent, now: u64, out: &mut impl FnMut(u64, Event)) {
+        let down = ev.kind != KeyKind::Release;
+        match ev.code {
+            keys::LSHIFT | keys::RSHIFT => self.shift = down,
+            keys::DELETE if self.view == View::Step => {
+                self.del_held = down;
+                return;
+            }
+            _ => {}
+        }
+        if !down {
+            return;
+        }
+        if self.entry.is_some() {
+            if ev.kind == KeyKind::Press || ev.code == keys::BACKSPACE {
+                self.entry_key(ev.code, now, out);
+            }
+            return;
+        }
+        self.blockers.clear();
+        // Transport works on every screen.
+        match ev.code {
+            keys::SPACE if ev.kind == KeyKind::Press => {
+                if self.seq.is_running() {
+                    self.seq.pause(now, out)
+                } else {
+                    self.seq.play(now, out)
+                }
+                return;
+            }
+            keys::O_UMLAUT | keys::A_UMLAUT => {
+                self.repeats = if ev.kind == KeyKind::Press { 0 } else { self.repeats + 1 };
+                let by = match self.repeats {
+                    0..=4 => 1,
+                    5..=12 => 2,
+                    _ => 4,
+                };
+                let pos = self.seq.position();
+                let to = if ev.code == keys::O_UMLAUT { pos.saturating_sub(by) } else { pos + by };
+                self.seq.jump(to, now, out);
+                return;
+            }
+            keys::DASH if ev.kind == KeyKind::Press => {
+                self.seq.set_cue();
+                return;
+            }
+            keys::DOT if ev.kind == KeyKind::Press => {
+                self.seq.jump_to_cue(now, out);
+                return;
+            }
+            keys::ESC => {
+                if self.view == View::Step && now < self.drawer_until {
+                    self.drawer_until = 0;
+                    return;
+                }
+                self.view = match self.view {
+                    View::Home => View::Home,
+                    View::Manager(_) => View::Home,
+                    View::Library(k) => View::Manager(k),
+                    View::Loops => View::Manager(Kind::Pattern),
+                    View::Step => View::Loops,
+                    View::Chain => View::Manager(Kind::Chain),
+                    View::Song => View::Manager(Kind::Song),
+                };
+                self.message.clear();
+                self.sync(now, out);
+                return;
+            }
+            _ => {}
+        }
+        if ev.kind == KeyKind::Repeat && !matches!(ev.code, keys::UP | keys::DOWN | keys::LEFT | keys::RIGHT) {
+            return;
+        }
+        match self.view {
+            View::Home => self.home_key(ev.code),
+            View::Manager(k) => self.manager_key(k, ev.code),
+            View::Library(k) => self.library_key(k, ev.code),
+            View::Loops => self.loops_key(ev.code),
+            View::Step => self.step_key(ev.code, now),
+            View::Chain | View::Song => self.list_key(ev.code),
+        }
+        self.sync(now, out);
+    }
+
+    fn start_entry(&mut self, purpose: Purpose, text: String) {
+        self.entry = Some(Entry { purpose, text });
+    }
+
+    fn entry_key(&mut self, code: u16, now: u64, out: &mut impl FnMut(u64, Event)) {
+        let Some(entry) = self.entry.as_mut() else { return };
+        let max = if matches!(entry.purpose, Purpose::Name { .. } | Purpose::LoopName) { NAME_MAX } else { ENTRY_MAX };
+        match code {
+            keys::ESC => self.entry = None,
+            keys::BACKSPACE => {
+                entry.text.pop();
+            }
+            keys::ENTER | keys::KP_ENTER => {
+                let e = self.entry.take().unwrap();
+                self.commit(e, now);
+                self.sync(now, out);
+            }
+            _ => {
+                if let Some(c) = keys::qwertz_char(code, self.shift) {
+                    if entry.text.chars().count() < max {
+                        entry.text.push(c);
+                    }
+                }
+            }
+        }
+    }
+
+    fn commit(&mut self, e: Entry, _now: u64) {
+        let text = e.text.trim().to_string();
+        match e.purpose {
+            Purpose::Name { kind, at, how } => {
+                let name = clip_name(&text);
+                if name.is_empty() {
+                    return self.err("name is empty");
+                }
+                let scale = self.project.playing_scale();
+                match how {
+                    NameHow::New => match kind {
+                        Kind::Pattern => self.project.patterns.put(at, Some(Pattern::new(&name, scale))),
+                        Kind::Chain => self.project.chains.put(at, Some(Chain { name: name.clone(), entries: Vec::new() })),
+                        Kind::Song => self.project.songs.put(at, Some(Song { name: name.clone(), scale, entries: Vec::new() })),
+                    },
+                    NameHow::Rename => match kind {
+                        Kind::Pattern => {
+                            if let Some(p) = self.project.patterns.get_mut(at) {
+                                p.name = name.clone()
+                            }
+                        }
+                        Kind::Chain => {
+                            if let Some(p) = self.project.chains.get_mut(at) {
+                                p.name = name.clone()
+                            }
+                        }
+                        Kind::Song => {
+                            if let Some(p) = self.project.songs.get_mut(at) {
+                                p.name = name.clone()
+                            }
+                        }
+                    },
+                    NameHow::Paste => match self.clip.clone() {
+                        Some(Clip::Pattern(mut p)) => {
+                            p.name = name.clone();
+                            self.project.patterns.put(at, Some(p))
+                        }
+                        Some(Clip::Chain(mut c)) => {
+                            c.name = name.clone();
+                            self.project.chains.put(at, Some(c))
+                        }
+                        Some(Clip::Song(mut s)) => {
+                            s.name = name.clone();
+                            self.project.songs.put(at, Some(s))
+                        }
+                        None => {}
+                    },
+                }
+                self.dirty = true;
+                self.ok(format!("{} {at} {name}", kind.name()));
+            }
+            Purpose::LoopName => {
+                let name = clip_name(&text);
+                if name.is_empty() {
+                    return self.err("name is empty");
+                }
+                let dest = self
+                    .edited_pattern()
+                    .and_then(|p| p.loops.get(self.loop_sel))
+                    .map(|l| l.dest.clone())
+                    .or_else(|| self.seq.instruments().first().cloned())
+                    .unwrap_or_default();
+                if let Some(p) = self.project.patterns.get_mut(self.edit) {
+                    p.loops.push(Loop::new(&name, &dest));
+                    self.loop_sel = p.loops.len() - 1;
+                    self.dirty = true;
+                }
+            }
+            Purpose::LoopLength | Purpose::PatternLength => match text.parse::<u8>() {
+                Ok(n) if (1..=STEPS as u8).contains(&n) => {
+                    if e.purpose == Purpose::LoopLength {
+                        if let Some(l) = self.edited_loop_mut() {
+                            l.length = n;
+                        }
+                    } else if let Some(p) = self.project.patterns.get_mut(self.edit) {
+                        p.length = n;
+                    }
+                    self.dirty = true;
+                }
+                _ => self.err(format!("length 1..{STEPS}")),
+            },
+            Purpose::Tempo => match text.replace(',', ".").parse::<f64>() {
+                Ok(b) if (20.0..=300.0).contains(&b) => {
+                    self.project.tempo_milli = (b * 1000.0).round() as u32;
+                    self.seq.set_tempo(self.project.tempo_milli);
+                    self.dirty = true;
+                }
+                _ => self.err("tempo 20..300 BPM"),
+            },
+            Purpose::Value(p) => {
+                let degrees = self.edited_pattern().map_or(12, |pt| pt.home.len());
+                match presets::parse(p, &text, degrees) {
+                    Ok(v) => {
+                        self.presets.add(p, v);
+                        self.dirty = true;
+                        self.ok(format!("new {} preset {}", p.label(), value_label(p, v)));
+                    }
+                    Err(m) => self.err(m),
+                }
+            }
+        }
+    }
+
+    fn home_key(&mut self, code: u16) {
+        match keys::fkey(code) {
+            Some(1) => self.open_manager(Kind::Pattern),
+            Some(2) => self.open_manager(Kind::Chain),
+            Some(3) => self.open_manager(Kind::Song),
+            Some(5) => {
+                let t = format!("{}", self.project.tempo_milli as f64 / 1000.0);
+                self.start_entry(Purpose::Tempo, t);
+            }
+            _ => {}
+        }
+    }
+
+    fn open_manager(&mut self, k: Kind) {
+        self.view = View::Manager(k);
+        self.message.clear();
+    }
+
+    fn manager_key(&mut self, k: Kind, code: u16) {
+        let ki = kind_index(k);
+        let at = self.cursor[ki];
+        let filled = self.project.name_of(k, at).is_some();
+        let pages = self.project.page_count(k) as u16;
+        let (row, col) = (at.slot / 8, at.slot % 8);
+        let move_to = |r: u8, c: u8| SlotRef { page: at.page, slot: r * 8 + c };
+        match code {
+            keys::UP if row > 0 => self.cursor[ki] = move_to(row - 1, col),
+            keys::DOWN if row < 7 => self.cursor[ki] = move_to(row + 1, col),
+            keys::LEFT if col > 0 => self.cursor[ki] = move_to(row, col - 1),
+            keys::RIGHT if col < 7 => self.cursor[ki] = move_to(row, col + 1),
+            keys::PAGE_UP if at.page > 0 => self.cursor[ki].page -= 1,
+            keys::PAGE_DOWN if at.page + 1 < pages => self.cursor[ki].page += 1,
+            keys::DELETE => {
+                if !filled {
+                    return;
+                }
+                let users = self.project.users(k, at);
+                if !users.is_empty() {
+                    self.err(format!("cannot delete {at}: still used"));
+                    self.blockers = users;
+                    return;
+                }
+                match k {
+                    Kind::Pattern => self.project.patterns.put(at, None),
+                    Kind::Chain => self.project.chains.put(at, None),
+                    Kind::Song => self.project.songs.put(at, None),
+                }
+                self.dirty = true;
+                self.ok(format!("deleted {at}"));
+            }
+            _ => self.manager_fkey(k, at, filled, keys::fkey(code)),
+        }
+    }
+
+    fn manager_fkey(&mut self, k: Kind, at: SlotRef, filled: bool, f: Option<u8>) {
+        match f {
+            Some(1) => {
+                let (how, text) = match self.project.name_of(k, at) {
+                    Some(n) => (NameHow::Rename, n.to_string()),
+                    None => (NameHow::New, String::new()),
+                };
+                self.start_entry(Purpose::Name { kind: k, at, how }, text);
+            }
+            Some(2) if filled => {
+                self.clip = match k {
+                    Kind::Pattern => self.project.patterns.get(at).cloned().map(Clip::Pattern),
+                    Kind::Chain => self.project.chains.get(at).cloned().map(Clip::Chain),
+                    Kind::Song => self.project.songs.get(at).cloned().map(Clip::Song),
+                };
+                self.ok(format!("copied {at}"));
+            }
+            Some(3) => match &self.clip {
+                Some(c) if c.kind() != k => self.err(format!("clipboard holds a {}", c.kind().name())),
+                Some(_) if filled => self.err(format!("{at} is not empty")),
+                Some(c) => {
+                    let name = next_name(c.name());
+                    self.start_entry(Purpose::Name { kind: k, at, how: NameHow::Paste }, name);
+                }
+                None => self.err("nothing copied"),
+            },
+            Some(4) if filled => {
+                let f = self.project.focus;
+                let added = match k {
+                    Kind::Pattern => self.project.chains.get_mut(f.chain).map(|c| c.entries.push(at)).is_some(),
+                    Kind::Chain => self.project.songs.get_mut(f.song).map(|s| s.entries.push(at)).is_some(),
+                    Kind::Song => {
+                        self.project.setlist.push(at);
+                        true
+                    }
+                };
+                if added {
+                    self.dirty = true;
+                    self.ok(format!("appended {at}"));
+                } else {
+                    self.err("no parent in focus");
+                }
+            }
+            Some(5) if filled => {
+                match k {
+                    Kind::Pattern => self.project.focus.pattern = at,
+                    Kind::Chain => self.project.focus.chain = at,
+                    Kind::Song => self.project.focus.song = at,
+                }
+                self.dirty = true;
+            }
+            Some(6) if filled => {
+                if let Some(t) = library::extract(&self.project, k, at) {
+                    let name = t.name().to_string();
+                    let w = self.library.store(t);
+                    self.writes.push(w);
+                    self.ok(format!("stored {name} in library"));
+                }
+            }
+            Some(7) => {
+                if filled {
+                    self.err(format!("{at} is not empty"));
+                } else {
+                    self.view = View::Library(k);
+                    self.list_sel = 0;
+                }
+            }
+            Some(8) if filled => {
+                self.edit = at;
+                self.list_sel = 0;
+                self.loop_sel = 0;
+                self.view = match k {
+                    Kind::Pattern => View::Loops,
+                    Kind::Chain => View::Chain,
+                    Kind::Song => View::Song,
+                };
+            }
+            Some(9) => {
+                let n = self.project.page_count(k) + 1;
+                let name = format!("page{n}");
+                match k {
+                    Kind::Pattern => self.project.patterns.pages.push(Page::new(&name)),
+                    Kind::Chain => self.project.chains.pages.push(Page::new(&name)),
+                    Kind::Song => self.project.songs.pages.push(Page::new(&name)),
+                }
+                self.cursor[kind_index(k)] = SlotRef { page: n as u16 - 1, slot: 0 };
+                self.dirty = true;
+            }
+            Some(10) => {
+                if at.page == 0 {
+                    return self.err("the main page stays");
+                }
+                let users = self.project.page_users(k, at.page);
+                if !users.is_empty() {
+                    self.err(format!("cannot delete page {}: still used", at.page + 1));
+                    self.blockers = users;
+                    return;
+                }
+                let p = at.page as usize;
+                match k {
+                    Kind::Pattern => drop(self.project.patterns.pages.remove(p)),
+                    Kind::Chain => drop(self.project.chains.pages.remove(p)),
+                    Kind::Song => drop(self.project.songs.pages.remove(p)),
+                }
+                self.shift_refs_after_page_delete(k, at.page);
+                self.cursor[kind_index(k)] = SlotRef { page: at.page - 1, slot: 0 };
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Pages after a deleted one move down by one; references and focus follow.
+    fn shift_refs_after_page_delete(&mut self, k: Kind, page: u16) {
+        let fix = |r: &mut SlotRef| {
+            if r.page > page {
+                r.page -= 1;
+            }
+        };
+        let pr = &mut self.project;
+        match k {
+            Kind::Pattern => {
+                for page in &mut pr.chains.pages {
+                    for c in page.slots.iter_mut().flatten() {
+                        c.entries.iter_mut().for_each(fix);
+                    }
+                }
+                fix(&mut pr.focus.pattern);
+            }
+            Kind::Chain => {
+                for page in &mut pr.songs.pages {
+                    for s in page.slots.iter_mut().flatten() {
+                        s.entries.iter_mut().for_each(fix);
+                    }
+                }
+                fix(&mut pr.focus.chain);
+            }
+            Kind::Song => {
+                pr.setlist.iter_mut().for_each(fix);
+                fix(&mut pr.focus.song);
+            }
+        }
+        for c in self.cursor.iter_mut() {
+            fix(c);
+        }
+        fix(&mut self.edit);
+    }
+
+    fn library_key(&mut self, k: Kind, code: u16) {
+        let rows = self.library.rows(k);
+        match code {
+            keys::UP => self.list_sel = self.list_sel.saturating_sub(1),
+            keys::DOWN if self.list_sel + 1 < rows.len() => self.list_sel += 1,
+            keys::ENTER | keys::KP_ENTER => self.library_open(k, &rows),
+            _ if keys::fkey(code) == Some(7) => self.library_open(k, &rows),
+            _ => {}
+        }
+    }
+
+    fn library_open(&mut self, k: Kind, rows: &[Row]) {
+        let Some(pick) = rows.get(self.list_sel).and_then(|r| r.pick) else {
+            return self.err(format!("pick a {}", k.name()));
+        };
+        let Some(t) = self.library.resolve(pick) else { return };
+        let at = self.cursor[kind_index(k)];
+        let name = t.name().to_string();
+        library::import(&mut self.project, t, at);
+        self.dirty = true;
+        self.view = View::Manager(k);
+        self.ok(format!("opened {name} into {at}"));
+    }
+
+    fn loops_key(&mut self, code: u16) {
+        let n = self.edited_pattern().map_or(0, |p| p.loops.len());
+        match code {
+            keys::UP => self.loop_sel = self.loop_sel.saturating_sub(1),
+            keys::DOWN if self.loop_sel + 1 < n => self.loop_sel += 1,
+            keys::CIRCUMFLEX if self.loop_sel < n => {
+                self.view = View::Step;
+                self.drawer_until = 0;
+            }
+            keys::DELETE => self.delete_loop(),
+            _ => match keys::fkey(code) {
+                Some(1) if n >= MAX_LOOPS => self.err(format!("at most {MAX_LOOPS} loops")),
+                Some(1) => self.start_entry(Purpose::LoopName, format!("loop{}", n + 1)),
+                Some(2) => self.delete_loop(),
+                Some(3) if self.loop_sel < n => {
+                    let l = self.edited_pattern().map_or(16, |p| p.loops[self.loop_sel].length);
+                    self.start_entry(Purpose::LoopLength, l.to_string());
+                }
+                Some(4) if self.loop_sel < n => {
+                    let names = self.seq.instruments().to_vec();
+                    if let Some(l) = self.edited_loop_mut() {
+                        let i = names.iter().position(|x| *x == l.dest).map_or(0, |i| (i + 1) % names.len().max(1));
+                        if let Some(d) = names.get(i) {
+                            l.dest = d.clone();
+                        }
+                        self.dirty = true;
+                    }
+                }
+                Some(5) => {
+                    let l = self.edited_pattern().map_or(16, |p| p.length);
+                    self.start_entry(Purpose::PatternLength, l.to_string());
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn delete_loop(&mut self) {
+        let i = self.loop_sel;
+        if let Some(p) = self.project.patterns.get_mut(self.edit) {
+            if i < p.loops.len() {
+                p.loops.remove(i);
+                self.loop_sel = i.min(p.loops.len().saturating_sub(1));
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn list_key(&mut self, code: u16) {
+        let n = match self.view {
+            View::Chain => self.project.chains.get(self.edit).map_or(0, |c| c.entries.len()),
+            _ => self.project.songs.get(self.edit).map_or(0, |s| s.entries.len()),
+        };
+        match code {
+            keys::UP => self.list_sel = self.list_sel.saturating_sub(1),
+            keys::DOWN if self.list_sel + 1 < n => self.list_sel += 1,
+            keys::DELETE if self.list_sel < n => {
+                let i = self.list_sel;
+                match self.view {
+                    View::Chain => drop(self.project.chains.get_mut(self.edit).map(|c| c.entries.remove(i))),
+                    _ => drop(self.project.songs.get_mut(self.edit).map(|s| s.entries.remove(i))),
+                }
+                self.list_sel = i.min(n.saturating_sub(2));
+                self.dirty = true;
+            }
+            _ if self.view == View::Song => {
+                let Some(s) = self.project.songs.get_mut(self.edit) else { return };
+                match keys::fkey(code) {
+                    Some(1) => s.scale.root = (s.scale.root + 1) % 12,
+                    Some(2) => {
+                        let i = ScaleKind::ALL.iter().position(|k| *k == s.scale.kind).unwrap_or(0);
+                        s.scale.kind = ScaleKind::ALL[(i + 1) % ScaleKind::ALL.len()];
+                    }
+                    _ => return,
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn step_key(&mut self, code: u16, now: u64) {
+        if code == keys::CIRCUMFLEX {
+            self.view = View::Loops;
+            return;
+        }
+        if let Some(f) = keys::fkey(code) {
+            if let Some(p) = Param::ALL.get(f as usize - 1) {
+                if self.param == *p {
+                    self.presets.cycle(*p);
+                    self.dirty = true;
+                } else {
+                    self.param = *p;
+                }
+                self.drawer_until = now + DRAWER_NS;
+            }
+            return;
+        }
+        match code {
+            keys::HOME | keys::END => {
+                let up = code == keys::END;
+                match self.param {
+                    Param::Pitch => {
+                        let o = self.presets.octave + if up { 1 } else { -1 };
+                        self.presets.octave = o.clamp(OCTAVE_MIN, OCTAVE_MAX);
+                    }
+                    Param::Cc => self.presets.cc_mode = self.presets.cc_mode.next(up),
+                    _ => return,
+                }
+                self.dirty = true;
+                self.drawer_until = now + DRAWER_NS;
+            }
+            keys::ENTER | keys::KP_ENTER if self.param == Param::On => self.err("On has no values: step keys toggle"),
+            keys::ENTER | keys::KP_ENTER => self.start_entry(Purpose::Value(self.param), String::new()),
+            keys::BACKSPACE => {
+                self.presets.remove_selected(self.param);
+                self.dirty = true;
+                self.drawer_until = now + DRAWER_NS;
+            }
+            keys::TAB => self.wide = !self.wide,
+            _ => {
+                if let Some(s) = keys::step_key(code) {
+                    if self.del_held {
+                        self.clear_step(s);
+                    } else {
+                        self.write_step(s);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes the selected preset of the current parameter into a step.
+    fn write_step(&mut self, s: usize) {
+        if self.param == Param::On {
+            let on = self.step_on(s);
+            if let Some(l) = self.edited_loop_mut() {
+                l.on.set(s, Cell::Lock(!on as i16));
+                self.dirty = true;
+            }
+            return;
+        }
+        let Some(v) = self.presets.current(self.param) else {
+            return self.err(format!("no {} preset: Return adds one", self.param.label()));
+        };
+        let (param, octave, mode) = (self.param, self.presets.octave, self.presets.cc_mode);
+        let degrees = self.edited_pattern().map_or(12, |p| p.home.len());
+        let Some(l) = self.edited_loop_mut() else { return };
+        match (param, v) {
+            (Param::Pitch, Value::Single(d)) => {
+                if d < 1 || d as usize > degrees {
+                    return self.err(format!("degree {d} is not in the home scale (1..{degrees})"));
+                }
+                l.degree.set(s, Cell::Lock(d));
+                l.octave.set(s, Cell::Lock(octave));
+            }
+            (Param::Velocity, Value::Single(x)) => l.velocity.set(s, Cell::Lock(x)),
+            (Param::Length, Value::Single(x)) => l.gate.set(s, Cell::Lock(x)),
+            (Param::Drum, Value::Single(x)) => l.drum.set(s, Cell::Lock(x)),
+            (Param::Cc, Value::Cc { cc, value }) => {
+                let Some(lane) = l.cc_lane_mut(cc) else {
+                    return self.err("all 8 CC lanes of this loop are taken");
+                };
+                match mode {
+                    CcMode::Lock => lane.set(s, Cell::Lock(value)),
+                    CcMode::Latch => lane.set(s, Cell::Latch(value)),
+                    CcMode::Constant => lane.default = value,
+                }
+            }
+            _ => return,
+        }
+        self.dirty = true;
+    }
+
+    fn clear_step(&mut self, s: usize) {
+        let cc = match self.presets.current(Param::Cc) {
+            Some(Value::Cc { cc, .. }) => Some(cc),
+            _ => None,
+        };
+        let param = self.param;
+        let Some(l) = self.edited_loop_mut() else { return };
+        match param {
+            Param::On => l.on.set(s, Cell::Empty),
+            Param::Pitch => {
+                l.degree.set(s, Cell::Empty);
+                l.octave.set(s, Cell::Empty);
+            }
+            Param::Velocity => l.velocity.set(s, Cell::Empty),
+            Param::Length => l.gate.set(s, Cell::Empty),
+            Param::Drum => l.drum.set(s, Cell::Empty),
+            Param::Cc => {
+                if let Some(lane) = cc.and_then(|c| l.ccs.iter_mut().find(|x| x.cc == c)) {
+                    lane.lane.set(s, Cell::Empty);
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    // ---------------------------------------------------------------- controller
+
+    /// Encoders set step values directly in step mode; transport and tempo work everywhere.
+    pub fn control(&mut self, c: Control, now: u64, out: &mut impl FnMut(u64, Event), fb: &mut impl FnMut(Feedback)) {
+        match c {
+            Control::Transport { which: Transport::StartStop, pressed: true } | Control::Footswitch { index: 0, pressed: true } => {
+                if self.seq.is_running() {
+                    self.seq.pause(now, out)
+                } else {
+                    self.seq.play(now, out)
+                }
+                fb(Feedback::TransportLed { which: Transport::StartStop, on: self.seq.is_running() });
+            }
+            Control::Tempo { delta } => {
+                let bpm = (self.project.tempo_milli as i32 + 500) / 1000 + delta as i32;
+                self.project.tempo_milli = bpm.clamp(20, 300) as u32 * 1000;
+                self.seq.set_tempo(self.project.tempo_milli);
+                fb(Feedback::Tempo { bpm: (self.project.tempo_milli / 1000) as u16 });
+                self.dirty = true;
+            }
+            Control::EncoderTurn { index, delta } if self.view == View::Step && (index as usize) < STEPS => {
+                self.turn(index as usize, delta as i16);
+                fb(Feedback::Ring { index, value: self.ring(index as usize) });
+                fb(Feedback::EncoderLed { index, on: self.step_on(index as usize) });
+            }
+            Control::EncoderPush { index, pressed: true } if self.view == View::Step && (index as usize) < STEPS => {
+                let s = index as usize;
+                let on = self.step_on(s);
+                if let Some(l) = self.edited_loop_mut() {
+                    l.on.set(s, Cell::Lock(!on as i16));
+                    self.dirty = true;
+                }
+                fb(Feedback::EncoderLed { index, on: self.step_on(s) });
+            }
+            _ => {}
+        }
+    }
+
+    fn turn(&mut self, s: usize, delta: i16) {
+        let (param, mode) = (self.param, self.presets.cc_mode);
+        let cc = match self.presets.current(Param::Cc) {
+            Some(Value::Cc { cc, .. }) => Some(cc),
+            _ => None,
+        };
+        let n = self.edited_pattern().map_or(12, |p| p.home.len()) as i16;
+        let Some(l) = self.edited_loop_mut() else { return };
+        match param {
+            Param::On => l.on.set(s, Cell::Lock(if delta > 0 { 1 } else { 0 })),
+            Param::Pitch => {
+                // Degrees count on into the next octave past the scale's top degree.
+                let total = l.octave.value(s) * n + (l.degree.value(s) - 1) + delta;
+                let total = total.clamp(ENC_OCTAVE_MIN * n, ENC_OCTAVE_MAX * n + n - 1);
+                l.degree.set(s, Cell::Lock(total.rem_euclid(n) + 1));
+                l.octave.set(s, Cell::Lock(total.div_euclid(n)));
+            }
+            Param::Velocity => l.velocity.set(s, Cell::Lock((l.velocity.value(s) + delta).clamp(1, 127))),
+            Param::Length => l.gate.set(s, Cell::Lock((l.gate.value(s) + delta).clamp(1, crate::model::MAX_GATE_TICKS))),
+            Param::Drum => {
+                let v = l.drum.value(s);
+                let base = if v < 0 { 36 } else { v };
+                l.drum.set(s, Cell::Lock((base + delta).clamp(0, 127)));
+            }
+            Param::Cc => {
+                let Some(cc) = cc else { return };
+                let Some(lane) = l.cc_lane_mut(cc) else { return };
+                match mode {
+                    CcMode::Constant => lane.default = (lane.default + delta).clamp(0, 127),
+                    CcMode::Lock => lane.set(s, Cell::Lock((lane.value(s) + delta).clamp(0, 127))),
+                    CcMode::Latch => lane.set(s, Cell::Latch((lane.value(s) + delta).clamp(0, 127))),
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn step_on(&self, s: usize) -> bool {
+        self.edited_pattern().and_then(|p| p.loops.get(self.loop_sel)).is_some_and(|l| l.on.value(s) != 0)
+    }
+
+    /// Ring position 0..127 for the current parameter's value of a step.
+    fn ring(&self, s: usize) -> u8 {
+        let Some(p) = self.edited_pattern() else { return 0 };
+        let Some(l) = p.loops.get(self.loop_sel) else { return 0 };
+        let v = match self.param {
+            Param::On => l.on.value(s) * 127,
+            Param::Pitch => p.home.note(l.degree.value(s), l.octave.value(s)) as i16,
+            Param::Velocity => l.velocity.value(s),
+            Param::Length => l.gate.value(s) * 127 / crate::model::MAX_GATE_TICKS,
+            Param::Drum => l.drum.value(s),
+            Param::Cc => match self.presets.current(Param::Cc) {
+                Some(Value::Cc { cc, .. }) => l.cc_lane(cc).map_or(0, |x| x.value(s)),
+                _ => 0,
+            },
+        };
+        v.clamp(0, 127) as u8
+    }
+
+    /// Sends rings and step lights for step mode, or dark rings elsewhere.
+    pub fn refresh(&self, fb: &mut impl FnMut(Feedback)) {
+        let step = self.view == View::Step;
+        for i in 0..ENCODERS.min(STEPS) {
+            fb(Feedback::Ring { index: i as u8, value: if step { self.ring(i) } else { 0 } });
+            fb(Feedback::EncoderLed { index: i as u8, on: step && self.step_on(i) });
+        }
+        fb(Feedback::TransportLed { which: Transport::StartStop, on: self.seq.is_running() });
+        fb(Feedback::Tempo { bpm: ((self.project.tempo_milli + 500) / 1000) as u16 });
+    }
+
+    // ---------------------------------------------------------------- drawing
+
+    pub fn render(&self, now: u64, sc: &mut Screen) {
+        sc.clear();
+        self.header(sc);
+        match self.view {
+            View::Home => self.draw_home(sc),
+            View::Manager(k) => self.draw_manager(k, sc),
+            View::Library(k) => self.draw_library(k, sc),
+            View::Loops => self.draw_loops(sc),
+            View::Step => self.draw_step(now, sc),
+            View::Chain | View::Song => self.draw_list(sc),
+        }
+        if !self.blockers.is_empty() {
+            let y0 = 21usize.saturating_sub(self.blockers.len().min(8) + 1);
+            sc.text(2, y0, &format!("{:<60}", "Blocked by (clear these first):"), WHITE | BRIGHT, RED);
+            for (i, b) in self.blockers.iter().take(8).enumerate() {
+                sc.text(2, y0 + 1 + i, &format!(" {b:<59}"), WHITE | BRIGHT, RED);
+            }
+        }
+        if let Some(e) = &self.entry {
+            let label = match e.purpose {
+                Purpose::Name { kind, at, how } => format!(
+                    "{} {} {at}",
+                    match how {
+                        NameHow::New => "new",
+                        NameHow::Rename => "rename",
+                        NameHow::Paste => "paste as",
+                    },
+                    kind.name()
+                ),
+                Purpose::LoopName => "new loop".into(),
+                Purpose::LoopLength => "loop length".into(),
+                Purpose::PatternLength => "pattern length".into(),
+                Purpose::Tempo => "tempo BPM".into(),
+                Purpose::Value(p) => format!("{} value", p.label()),
+            };
+            sc.text(0, 21, &format!("{:<80}", format!(" {label}: {}_   (Return ok, Esc cancel)", e.text)), BLACK, YELLOW);
+        } else if !self.message.is_empty() {
+            sc.text(1, 21, &self.message, if self.message_err { RED | BRIGHT } else { GREEN | BRIGHT }, BLACK);
+        }
+        self.fkeys(sc);
+    }
+
+    fn header(&self, sc: &mut Screen) {
+        let title = match self.view {
+            View::Home => "HOME".to_string(),
+            View::Manager(k) => format!("{} MANAGER", k.name().to_uppercase()),
+            View::Library(k) => format!("LIBRARY > {}", k.name()),
+            View::Loops => "PATTERN LOOPS".into(),
+            View::Step => "STEP EDITOR".into(),
+            View::Chain => "CHAIN".into(),
+            View::Song => "SONG".into(),
+        };
+        sc.text(0, 0, &format!(" {title:<26}"), BLACK, CYAN);
+        let pl = self.seq.playlist();
+        let pos = self.seq.position();
+        let at = pl.get(pos).map(|r| r.to_string()).unwrap_or("-".into());
+        let src = match self.seq.source() {
+            Source::Song(_) => "song",
+            Source::Pattern(_) => "pattern",
+        };
+        let t = format!(
+            "{} {:>5.1} BPM  {src} {}/{} {at:<6} step {:>2}  cue {}",
+            if self.seq.is_running() { "PLAY " } else { "PAUSE" },
+            self.project.tempo_milli as f64 / 1000.0,
+            pos + 1,
+            pl.len(),
+            self.seq.pattern_step() + 1,
+            self.seq.cue() + 1
+        );
+        sc.text(27, 0, &format!("{t:<53}"), if self.seq.is_running() { GREEN | BRIGHT } else { WHITE }, BLACK);
+        sc.text(0, 1, &"-".repeat(80), BLACK | BRIGHT, BLACK);
+    }
+
+    fn fkeys(&self, sc: &mut Screen) {
+        let labels: [&str; 12] = match self.view {
+            View::Home => ["Patt", "Chan", "Song", "", "Tmpo", "", "", "", "", "", "", ""],
+            View::Manager(k) => {
+                let filled = self.project.name_of(k, self.cursor[kind_index(k)]).is_some();
+                [if filled { "Name" } else { "New" }, "Copy", "Pste", "Appd", "Focs", "Lib+", "Lib>", "Edit", "+Pg", "-Pg", "", ""]
+            }
+            View::Library(_) => ["", "", "", "", "", "", "Open", "", "", "", "", ""],
+            View::Loops => ["Add", "Del", "LLen", "Dest", "PLen", "", "", "", "", "", "", ""],
+            View::Step => ["On", "Ptch", "Vel", "Len", "Drum", "CC", "", "", "", "", "", ""],
+            View::Song => ["Root", "Scal", "", "", "", "", "", "", "", "", "", ""],
+            View::Chain => [""; 12],
+        };
+        for (i, l) in labels.iter().enumerate() {
+            let x = i * 6;
+            let on = self.view == View::Step && i == self.param.index();
+            // "1Patt " for F1..F9, "10-Pg " for F10..F12: number, label, one space.
+            let num = (i + 1).to_string();
+            let l: String = l.chars().take(5 - num.len()).collect();
+            sc.text(x, 23, &num, CYAN | BRIGHT, BLACK);
+            sc.text(x + num.len(), 23, &format!("{l:<w$}", w = 5 - num.len()), if on { BLACK } else { WHITE }, if on { CYAN } else { BLACK });
+        }
+        let hint = match self.view {
+            View::Home => "Esc up",
+            View::Step => "^ back",
+            View::Loops => "^ steps",
+            View::Chain | View::Song => "Del remove",
+            _ => "Esc back",
+        };
+        sc.text(72, 23, hint, BLACK | BRIGHT, BLACK);
+    }
+
+    fn draw_home(&self, sc: &mut Screen) {
+        let p = &self.project;
+        let f = p.focus;
+        let nm = |k: Kind, r: SlotRef| p.name_of(k, r).unwrap_or("(empty)").to_string();
+        sc.text(2, 3, "Mode: compose", WHITE, BLACK);
+        sc.text(2, 4, &format!("Tempo: {:.1} BPM", p.tempo_milli as f64 / 1000.0), WHITE, BLACK);
+        sc.text(2, 5, &format!("Playing scale: {}", p.playing_scale().label()), WHITE, BLACK);
+        sc.text(2, 7, "Focus", YELLOW | BRIGHT, BLACK);
+        sc.text(4, 8, &format!("song    {:<6} {}", f.song, nm(Kind::Song, f.song)), WHITE, BLACK);
+        sc.text(4, 9, &format!("chain   {:<6} {}", f.chain, nm(Kind::Chain, f.chain)), WHITE, BLACK);
+        sc.text(4, 10, &format!("pattern {:<6} {}", f.pattern, nm(Kind::Pattern, f.pattern)), WHITE, BLACK);
+        sc.text(2, 12, "Song sequence", YELLOW | BRIGHT, BLACK);
+        for (i, r) in p.setlist.iter().take(8).enumerate() {
+            sc.text(4, 13 + i, &format!("{:>2}. {:<6} {}", i + 1, r, nm(Kind::Song, *r)), WHITE, BLACK);
+        }
+    }
+
+    fn draw_manager(&self, k: Kind, sc: &mut Screen) {
+        let at = self.cursor[kind_index(k)];
+        let p = &self.project;
+        let focus = match k {
+            Kind::Pattern => p.focus.pattern,
+            Kind::Chain => p.focus.chain,
+            Kind::Song => p.focus.song,
+        };
+        sc.text(
+            1,
+            2,
+            &format!(
+                "page {}/{} {:<9}  cursor {} {}   focus {} {}",
+                at.page + 1,
+                p.page_count(k),
+                p.page_name(k, at.page as usize),
+                at,
+                p.name_of(k, at).unwrap_or(""),
+                focus,
+                p.name_of(k, focus).unwrap_or("")
+            ),
+            WHITE,
+            BLACK,
+        );
+        for slot in 0..SLOTS as u8 {
+            let r = SlotRef { page: at.page, slot };
+            let (x, y) = ((slot % 8) as usize * 10, 4 + (slot / 8) as usize * 2);
+            let name = p.name_of(k, r);
+            let (fg, bg) = if r == at {
+                (BLACK, if name.is_some() { WHITE } else { BLUE })
+            } else if r == focus {
+                (YELLOW | BRIGHT, BLACK)
+            } else if name.is_some() {
+                (WHITE, BLACK)
+            } else {
+                (BLACK | BRIGHT, BLACK)
+            };
+            let tag = format!("{}{}", (b'a' + slot / 8) as char, slot % 8 + 1);
+            sc.text(x, y, &format!("{:<9}", format!("{tag}{}", if r == focus { " *" } else { "" })), fg, bg);
+            sc.text(x, y + 1, &format!("{:<9}", name.unwrap_or(".")), fg, bg);
+        }
+        if let Some(c) = &self.clip {
+            sc.text(1, 20, &format!("clipboard: {} {}", c.kind().name(), c.name()), BLACK | BRIGHT, BLACK);
+        }
+    }
+
+    fn draw_library(&self, k: Kind, sc: &mut Screen) {
+        let rows = self.library.rows(k);
+        let into = self.cursor[kind_index(k)];
+        sc.text(1, 2, &format!("open a {} into {}   (Up/Down, Return)", k.name(), into), WHITE, BLACK);
+        if rows.is_empty() {
+            sc.text(2, 4, "library is empty: F6 in a manager stores an element", BLACK | BRIGHT, BLACK);
+        }
+        let first = self.list_sel.saturating_sub(15);
+        for (i, r) in rows.iter().enumerate().skip(first).take(17) {
+            let sel = i == self.list_sel;
+            let fg = if sel { BLACK } else if r.pick.is_some() { WHITE | BRIGHT } else { BLACK | BRIGHT };
+            let line = format!("{}{}", "  ".repeat(r.depth), r.label);
+            sc.text(2, 3 + i - first, &format!("{line:<60}"), fg, if sel { WHITE } else { BLACK });
+        }
+    }
+
+    fn draw_loops(&self, sc: &mut Screen) {
+        let Some(p) = self.edited_pattern() else { return };
+        sc.text(
+            1,
+            2,
+            &format!("pattern {} {}   length {}   home scale {}", self.edit, p.name, p.length, p.home.label()),
+            WHITE,
+            BLACK,
+        );
+        if p.loops.is_empty() {
+            sc.text(2, 4, "no loops: F1 adds one", BLACK | BRIGHT, BLACK);
+        }
+        for (i, l) in p.loops.iter().enumerate() {
+            let sel = i == self.loop_sel;
+            let used = (0..STEPS).filter(|s| l.on.value(*s) != 0).count();
+            let line = format!(
+                " {:<9}  dest {:<10}  length {:>2}  {:>2} steps on  {} cc lanes",
+                l.name,
+                l.dest,
+                l.length,
+                used,
+                l.ccs.len()
+            );
+            sc.text(1, 4 + i, &format!("{line:<78}"), if sel { BLACK } else { WHITE }, if sel { WHITE } else { BLACK });
+        }
+    }
+
+    fn draw_list(&self, sc: &mut Screen) {
+        let (title, entries, kind): (String, Vec<SlotRef>, Kind) = match self.view {
+            View::Chain => match self.project.chains.get(self.edit) {
+                Some(c) => (format!("chain {} {}", self.edit, c.name), c.entries.clone(), Kind::Pattern),
+                None => return,
+            },
+            _ => match self.project.songs.get(self.edit) {
+                Some(s) => (format!("song {} {}   scale {}", self.edit, s.name, s.scale.label()), s.entries.clone(), Kind::Chain),
+                None => return,
+            },
+        };
+        sc.text(1, 2, &title, WHITE, BLACK);
+        if entries.is_empty() {
+            sc.text(2, 4, &format!("empty: F4 in the {} manager appends", kind.name()), BLACK | BRIGHT, BLACK);
+        }
+        let first = self.list_sel.saturating_sub(15);
+        for (i, r) in entries.iter().enumerate().skip(first).take(16) {
+            let sel = i == self.list_sel;
+            let name = self.project.name_of(kind, *r).unwrap_or("(missing)");
+            let line = format!(" {:>2}. {:<6} {}", i + 1, r, name);
+            sc.text(1, 4 + i - first, &format!("{line:<50}"), if sel { BLACK } else { WHITE }, if sel { WHITE } else { BLACK });
+        }
+    }
+
+    fn step_text(&self, p: &Pattern, l: &Loop, s: usize) -> (String, bool) {
+        let set = |c: Cell| c != Cell::Empty;
+        match self.param {
+            Param::On => ((if l.on.value(s) != 0 { "X" } else { "." }).into(), set(l.on.cell(s))),
+            Param::Pitch => {
+                let (d, o) = (l.degree.value(s), l.octave.value(s));
+                let t = if o == 0 { format!("{d}") } else { format!("{d}{o:+}") };
+                let _ = p;
+                (t, set(l.degree.cell(s)) || set(l.octave.cell(s)))
+            }
+            Param::Velocity => (l.velocity.value(s).to_string(), set(l.velocity.cell(s))),
+            Param::Length => (l.gate.value(s).to_string(), set(l.gate.cell(s))),
+            Param::Drum => {
+                let v = l.drum.value(s);
+                (if v < 0 { "-".into() } else { note_name(v as i32) }, set(l.drum.cell(s)))
+            }
+            Param::Cc => match self.presets.current(Param::Cc) {
+                Some(Value::Cc { cc, .. }) => match l.cc_lane(cc) {
+                    Some(lane) => match lane.cell(s) {
+                        Cell::Lock(v) => (format!("{v}"), true),
+                        Cell::Latch(v) => (format!("{v}>"), true),
+                        Cell::Empty => (format!("{}", lane.default), false),
+                    },
+                    None => ("".into(), false),
+                },
+                _ => ("".into(), false),
+            },
+        }
+    }
+
+    fn draw_step(&self, now: u64, sc: &mut Screen) {
+        let Some(p) = self.edited_pattern() else { return };
+        let Some(l) = p.loops.get(self.loop_sel) else { return };
+        let playing_here = self.seq.is_running() && self.seq.current_pattern() == Some(self.edit);
+        let head = playing_here.then(|| (self.seq.pattern_step() % l.length.max(1) as u64) as usize);
+        let mode = if self.param == Param::Cc { format!("   cc mode {}", self.presets.cc_mode.name()) } else { String::new() };
+        sc.text(
+            1,
+            2,
+            &format!("loop {} -> {}  len {}  | pattern {} len {}  home {}{mode}", l.name, l.dest, l.length, p.name, p.length, p.home.label()),
+            WHITE,
+            BLACK,
+        );
+        let (cols, w, rows) = if self.wide { (16, 5, 2) } else { (8, 10, 4) };
+        for s in 0..STEPS {
+            let (r, c) = (s / cols, s % cols);
+            let (x, y) = (c * w, 4 + r * if self.wide { 3 } else { 4 });
+            let _ = rows;
+            let (text, set) = self.step_text(p, l, s);
+            let inside = s < l.length as usize;
+            let on = l.on.value(s) != 0;
+            let bg = if head == Some(s) { BLUE } else { BLACK };
+            let num_fg = if !inside { BLACK | BRIGHT } else if on { GREEN | BRIGHT } else { WHITE };
+            let val_fg = if !inside { BLACK | BRIGHT } else if set { WHITE | BRIGHT } else { CYAN };
+            sc.text(x, y, &format!("{:<w$}", format!("{:>2}", s + 1), w = w - 1), num_fg, bg);
+            let t: String = text.chars().take(w - 1).collect();
+            sc.text(x, y + 1, &format!("{t:<w$}", w = w - 1), val_fg, bg);
+        }
+        // Selection line: what each F-key's parameter writes right now.
+        for (i, prm) in Param::ALL.iter().enumerate() {
+            let mut t = if *prm == Param::On { "tggl".into() } else { self.presets.label(*prm, self.presets.selected[i]) };
+            if *prm == Param::Pitch && self.presets.octave != 0 {
+                t = format!("{t}{:+}", self.presets.octave);
+            }
+            let cur = *prm == self.param;
+            sc.text(i * 6, 22, &format!("{:<6}", t.chars().take(5).collect::<String>()), if cur { YELLOW | BRIGHT } else { WHITE }, BLACK);
+        }
+        if now < self.drawer_until {
+            self.draw_drawer(sc);
+        }
+    }
+
+    /// The current parameter's presets, unfolding upward from the selection line.
+    fn draw_drawer(&self, sc: &mut Screen) {
+        let prm = self.param;
+        let n = self.presets.len(prm);
+        let x = (prm.index() * 6).min(80 - 12);
+        let shown = n.min(16);
+        let sel = self.presets.selected[prm.index()];
+        let first = (sel + 1).saturating_sub(shown);
+        let top = 21 - shown;
+        let axis = match prm {
+            Param::Pitch => format!("oct {:+}", self.presets.octave),
+            Param::Cc => self.presets.cc_mode.name().to_string(),
+            _ => String::new(),
+        };
+        if top > 3 {
+            sc.text(x, top - 1, &format!(" {:<10}", if axis.is_empty() { prm.label().to_string() } else { axis }), BLACK, CYAN);
+        }
+        for (row, i) in (first..first + shown).enumerate() {
+            let t = self.presets.label(prm, i);
+            let s = i == sel;
+            sc.text(x, top + row, &format!(" {t:<10}"), if s { BLACK } else { WHITE | BRIGHT }, if s { YELLOW } else { BLUE });
+        }
+        if prm == Param::On {
+            sc.text(x, 20, &format!(" {:<10}", "toggle"), BLACK, YELLOW);
+        } else if n == 0 {
+            sc.text(x, 20, &format!(" {:<10}", "(none)"), WHITE, BLUE);
+        }
+    }
+}

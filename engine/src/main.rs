@@ -1,14 +1,19 @@
-//! The engine process: plays the pattern to the routed MIDI ports, takes edits from the
-//! control surface, sends feedback to it, and autosaves. Ports that drop off and come back
-//! (network sessions, USB devices) are reconnected while it runs.
-//! Usage: seq-engine [--state P] [--routing P] [--profile P] [--seconds N] [--play] [--print]
+//! The engine process: plays the project to the routed MIDI ports, takes keys (network viewer,
+//! Pi keyboard) and controller input, draws the text screen, and autosaves. Ports that drop
+//! off and come back (network sessions, USB devices) are reconnected while it runs.
+//! Usage: seq-engine [--state P] [--library DIR] [--routing P] [--profile P] [--port N]
+//!                   [--tty /dev/tty1] [--keyboard auto|PATH] [--seconds N] [--print] [--stats]
 
-use seq_engine::control::{Feedback, Profile, Transport};
+use seq_engine::control::{Feedback, Profile};
+use seq_engine::keys::KeyEvent;
+use seq_engine::library::Library;
 use seq_engine::midi::{Outputs, Routing};
 use seq_engine::ports::{wiring, Wiring};
+use seq_engine::remote::{self, Display};
+use seq_engine::screen::Screen;
 use seq_engine::sequencer::{Event, Sequencer};
-use seq_engine::state::{load, save_atomic, Autosave, State};
-use seq_engine::surface::Surface;
+use seq_engine::state::{load, save_bytes, Autosave};
+use seq_engine::ui::App;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -17,12 +22,21 @@ use std::time::{Duration, Instant};
 const AUTOSAVE_QUIET_NS: u64 = 3_000_000_000;
 const AUTOSAVE_MAX_WAIT_NS: u64 = 10_000_000_000;
 /// Longest wait while idle, so autosave deadlines and port changes are still checked.
-const IDLE_WAIT_NS: u64 = 250_000_000;
+const IDLE_WAIT_NS: u64 = 50_000_000;
+/// Screen frames at most this often.
+const FRAME_NS: u64 = 50_000_000;
+/// A frame is only drawn when the next tick is at least this far away.
+const FRAME_GAP_NS: u64 = 3_000_000;
 /// How often the watcher lists ports. ALSA reuses port numbers, so a port that vanishes and
 /// returns faster than this can go unnoticed; network sessions take seconds to come back.
 const PORT_SCAN: Duration = Duration::from_millis(500);
 
 type ControlMsg = ([u8; 3], usize);
+
+enum Input {
+    Control(ControlMsg),
+    Key(KeyEvent),
+}
 
 /// Set by SIGTERM/SIGINT; the main loop then stops the transport and saves before exiting.
 static QUIT: AtomicBool = AtomicBool::new(false);
@@ -78,7 +92,7 @@ fn spawn_watcher(profile: Profile, routing: Routing, tx: SyncSender<Wiring>) {
     });
 }
 
-fn connect_input(name: &str, tx: SyncSender<ControlMsg>) -> Option<midir::MidiInputConnection<()>> {
+fn connect_input(name: &str, tx: SyncSender<Input>) -> Option<midir::MidiInputConnection<()>> {
     let inp = midir::MidiInput::new("seq-engine-in").ok()?;
     let port = inp.ports().into_iter().find(|p| inp.port_name(p).ok().as_deref() == Some(name))?;
     // Controller input arrives on midir's thread; a bounded, preallocated queue hands it over.
@@ -86,7 +100,7 @@ fn connect_input(name: &str, tx: SyncSender<ControlMsg>) -> Option<midir::MidiIn
         if m.len() <= 3 {
             let mut b = [0u8; 3];
             b[..m.len()].copy_from_slice(m);
-            let _ = tx.try_send((b, m.len()));
+            let _ = tx.try_send(Input::Control((b, m.len())));
         }
     }, ())
     .ok()
@@ -109,7 +123,7 @@ struct Io {
 impl Io {
     /// Reconnects the parts whose port changed. Returns true if the feedback port is new, so
     /// the caller resends the whole surface.
-    fn apply(&mut self, w: Wiring, routing: &Routing, in_tx: &SyncSender<ControlMsg>) -> bool {
+    fn apply(&mut self, w: Wiring, routing: &Routing, in_tx: &SyncSender<Input>) -> bool {
         let label = |p: &Option<String>| p.clone().unwrap_or_else(|| "none".into());
         if w.outputs != self.wiring.outputs {
             let (outputs, warnings) = Outputs::open(routing, &w.outputs);
@@ -145,47 +159,95 @@ fn latest(rx: &Receiver<Wiring>) -> Option<Wiring> {
 
 fn main() {
     let mut state_path = PathBuf::from("state.json");
+    let mut library_dir: Option<PathBuf> = None;
     let mut routing_path = PathBuf::from("routing.json");
     let mut profile_path = PathBuf::from("../profiles/pcr32.json");
-    let (mut seconds, mut play, mut print) = (0u64, false, false);
+    let mut tty: Option<PathBuf> = None;
+    let mut keyboard: Option<String> = None;
+    let mut port = remote::PORT;
+    let (mut seconds, mut print, mut stats) = (0u64, false, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--state" => state_path = args.next().expect("--state needs a path").into(),
+            "--library" => library_dir = Some(args.next().expect("--library needs a directory").into()),
             "--routing" => routing_path = args.next().expect("--routing needs a path").into(),
             "--profile" => profile_path = args.next().expect("--profile needs a path").into(),
+            "--port" => port = args.next().and_then(|s| s.parse().ok()).expect("--port needs a number"),
+            "--tty" => tty = Some(args.next().expect("--tty needs a path").into()),
+            "--keyboard" => keyboard = Some(args.next().expect("--keyboard needs auto or a path")),
             "--seconds" => seconds = args.next().and_then(|s| s.parse().ok()).expect("--seconds needs a number"),
-            "--play" => play = true,
             "--print" => print = true,
+            "--stats" => stats = true,
             other => panic!("unknown argument {other}"),
         }
     }
 
     on_quit_signals();
-    let (state, outcome) = load(&state_path);
-    println!("state {}: {:?}, {} BPM", state_path.display(), outcome, state.bpm_milli as f64 / 1000.0);
     let routing: Routing = read_json(&routing_path);
     let profile: Profile = read_json(&profile_path);
     profile.validate().unwrap_or_else(|e| panic!("profile {}: {e}", profile_path.display()));
+    let (state, outcome) = load(&state_path, &routing.names());
+    println!("state {}: {:?}", state_path.display(), outcome);
+    let library_dir = library_dir.unwrap_or_else(|| state_path.with_file_name("library"));
+    if let Err(e) = std::fs::create_dir_all(&library_dir) {
+        eprintln!("library {}: {e}", library_dir.display());
+    }
+    let library = Library::load(&library_dir);
+    println!("library {}: {} templates", library_dir.display(), library.items.len());
 
-    let (in_tx, in_rx) = sync_channel::<ControlMsg>(256);
+    let (in_tx, in_rx) = sync_channel::<Input>(256);
+    let (key_tx, key_rx) = sync_channel::<KeyEvent>(256);
     let (wiring_tx, wiring_rx) = sync_channel::<Wiring>(4);
     spawn_watcher(profile.clone(), routing.clone(), wiring_tx);
 
+    // Keys come from their own threads; forward them into the one input queue.
+    {
+        let tx = in_tx.clone();
+        std::thread::spawn(move || {
+            for k in key_rx {
+                if tx.send(Input::Key(k)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    let mut display = Display::new();
+    match remote::serve(port, key_tx.clone(), &mut display) {
+        Ok(()) => println!("viewer port {port}"),
+        Err(e) => eprintln!("viewer port {port}: {e}"),
+    }
+    if let Some(t) = &tty {
+        match seq_engine::console::open_tty(t) {
+            Ok(sink) => display.add_sink(sink),
+            Err(e) => eprintln!("console {}: {e}", t.display()),
+        }
+    }
+    if let Some(k) = keyboard {
+        let path = if k == "auto" { seq_engine::console::find_keyboard() } else { Some(PathBuf::from(k)) };
+        match path {
+            Some(p) => match seq_engine::console::read_keyboard(p.clone(), key_tx.clone()) {
+                Ok(()) => println!("keyboard {}", p.display()),
+                Err(e) => eprintln!("keyboard {}: {e}", p.display()),
+            },
+            None => println!("warning: no keyboard found"),
+        }
+    }
+    drop(key_tx);
+
     // Saving happens off the timing thread: an SD card flush can take tens of milliseconds.
-    let (save_tx, save_rx) = sync_channel::<State>(1);
-    let save_path = state_path.clone();
+    let (save_tx, save_rx) = sync_channel::<(PathBuf, Vec<u8>)>(8);
     let saver = std::thread::spawn(move || {
-        for st in save_rx {
-            if let Err(e) = save_atomic(&save_path, &st) {
-                eprintln!("save failed: {e}");
+        for (path, data) in save_rx {
+            if let Err(e) = save_bytes(&path, &data) {
+                eprintln!("save {} failed: {e}", path.display());
             }
         }
     });
 
     // Every field starts disconnected, so the first wiring report connects all that exists.
     let mut io = Io {
-        wiring: Wiring { controller_in: None, feedback: None, outputs: Default::default() },
+        wiring: Wiring { controller_in: None, feedback: None, outputs: Vec::new() },
         outputs: Outputs::none(),
         input: None,
         feedback: None,
@@ -198,12 +260,18 @@ fn main() {
 
     let t0 = Instant::now();
     let now = || t0.elapsed().as_nanos() as u64;
-    let mut seq = Sequencer::new(state.pattern.clone(), state.bpm_milli);
-    let mut surface = Surface::default();
+    let seq = Sequencer::new(state.project.tempo_milli, routing.names());
+    let mut app = App::new(state, seq, library);
+    let mut screen = Screen::default();
+    let mut last_frame = 0u64;
+    let mut last_view = app.view;
     let mut autosave = Autosave::new(AUTOSAVE_QUIET_NS, AUTOSAVE_MAX_WAIT_NS);
     let (mut sent, mut worst_late_ns) = (0u64, 0u64);
+    let (mut frames, mut worst_frame_ns) = (0u64, 0u64);
+    // Per 10 s window, for --stats.
+    let (mut win_start, mut win_late, mut win_frame) = (0u64, 0u64, 0u64);
     let end = if seconds == 0 { u64::MAX } else { seconds * 1_000_000_000 };
-    let mut started = !play;
+    let snapshot = |app: &App| serde_json::to_vec(&app.state()).unwrap_or_default();
 
     while now() < end && !QUIT.load(Ordering::Relaxed) {
         if let Some(w) = latest(&wiring_rx) {
@@ -212,7 +280,9 @@ fn main() {
         // Built per pass so `io` can be reconnected between passes.
         let Io { outputs, feedback, .. } = &mut io;
         let mut emit = |at: u64, e: Event| {
-            worst_late_ns = worst_late_ns.max(now().saturating_sub(at));
+            let late = now().saturating_sub(at);
+            worst_late_ns = worst_late_ns.max(late);
+            win_late = win_late.max(late);
             outputs.send(e);
             sent += 1;
             if print && e != Event::Clock {
@@ -224,38 +294,64 @@ fn main() {
                 let _ = c.send(&profile.encode(f));
             }
         };
-        if needs_refresh {
-            surface.refresh(&seq, &mut fb);
+        if needs_refresh || app.view != last_view {
+            app.refresh(&mut fb);
             needs_refresh = false;
-        }
-        if !started {
-            seq.start(now(), &mut emit);
-            fb(Feedback::TransportLed { which: Transport::StartStop, on: true });
-            started = true;
+            last_view = app.view;
         }
 
-        // Wait for controller input or the next tick, whichever comes first.
+        // Wait for input or the next tick, whichever comes first.
         let n = now();
-        let deadline = seq.next_due().unwrap_or(u64::MAX).min(n + IDLE_WAIT_NS).min(end);
+        let deadline = app.seq.next_due().unwrap_or(u64::MAX).min(n + IDLE_WAIT_NS).min(end);
         match in_rx.recv_timeout(Duration::from_nanos(deadline.saturating_sub(n))) {
-            Ok((msg, len)) => {
+            Ok(Input::Control((msg, len))) => {
                 if let Some(c) = profile.decode(&msg[..len]) {
                     if print {
                         println!("{:>9.3} ms  control {:?}", now() as f64 / 1e6, c);
                     }
-                    if surface.handle(c, &mut seq, now(), &mut emit, &mut fb).0 {
-                        autosave.mark_dirty(now());
-                    }
+                    app.control(c, now(), &mut emit, &mut fb);
                 }
             }
+            Ok(Input::Key(k)) => app.key(k, now(), &mut emit),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => unreachable!("main holds a sender"),
         }
-        seq.advance(now(), &mut emit);
+        app.seq.advance(now(), &app.project, &mut emit);
+        if app.dirty {
+            autosave.mark_dirty(now());
+            app.dirty = false;
+        }
+        for w in app.writes.drain(..) {
+            if save_tx.try_send(w).is_err() {
+                eprintln!("library write dropped: saver busy");
+            }
+        }
+
+        // Draw between ticks, never right before one.
+        let n = now();
+        let gap_ok = app.seq.next_due().is_none_or(|d| d.saturating_sub(n) >= FRAME_GAP_NS);
+        if n.saturating_sub(last_frame) >= FRAME_NS && gap_ok {
+            if display.need_full.swap(false, Ordering::Relaxed) {
+                screen.force_full();
+            }
+            app.render(n, &mut screen);
+            let mut frame = Vec::with_capacity(512);
+            screen.diff(&mut frame);
+            if !frame.is_empty() {
+                display.send(frame);
+            }
+            last_frame = n;
+            frames += 1;
+            worst_frame_ns = worst_frame_ns.max(now() - n);
+            win_frame = win_frame.max(now() - n);
+        }
+        if stats && now() - win_start >= 10_000_000_000 {
+            println!("stats: worst lateness {:.3} ms, slowest frame {:.3} ms", win_late as f64 / 1e6, win_frame as f64 / 1e6);
+            (win_start, win_late, win_frame) = (now(), 0, 0);
+        }
 
         if autosave.due(now()) {
-            let st = State { pattern: seq.pattern.clone(), bpm_milli: seq.bpm_milli() };
-            match save_tx.try_send(st) {
+            match save_tx.try_send((state_path.clone(), snapshot(&app))) {
                 Ok(()) => autosave.saved(),
                 Err(TrySendError::Full(_)) => {} // saver busy: retry next pass
                 Err(TrySendError::Disconnected(_)) => eprintln!("saver thread gone"),
@@ -263,13 +359,15 @@ fn main() {
         }
     }
 
-    seq.stop(now(), &mut |at, e| {
+    app.seq.pause(now(), &mut |at, e| {
         worst_late_ns = worst_late_ns.max(now().saturating_sub(at));
         io.outputs.send(e);
         sent += 1;
     });
     println!("events sent: {sent}, worst lateness: {:.3} ms", worst_late_ns as f64 / 1e6);
-    let _ = save_tx.send(State { pattern: seq.pattern.clone(), bpm_milli: seq.bpm_milli() });
+    println!("frames: {frames}, slowest frame: {:.3} ms", worst_frame_ns as f64 / 1e6);
+    let _ = save_tx.send((state_path.clone(), snapshot(&app)));
     drop(save_tx);
     let _ = saver.join();
 }
+

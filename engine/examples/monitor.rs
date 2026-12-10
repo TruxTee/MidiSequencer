@@ -10,7 +10,10 @@ fn main() {
     let inp = midir::MidiInput::new("seq-monitor").unwrap();
     let port = inp.ports().into_iter()
         .find(|p| inp.port_name(p).unwrap_or_default().to_lowercase().contains(&want))
-        .expect("no matching input port");
+        .unwrap_or_else(|| {
+            let names: Vec<String> = inp.ports().iter().filter_map(|p| inp.port_name(p).ok()).collect();
+            panic!("no input port matching '{want}'; have {names:?}")
+        });
     println!("listening on {}", inp.port_name(&port).unwrap());
     let t0 = Instant::now();
     let log: Arc<Mutex<Vec<(f64, Vec<u8>)>>> = Arc::default();

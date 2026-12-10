@@ -1,4 +1,8 @@
-use crate::pattern::Pattern;
+//! What survives a power cut: the project and the global presets, in one JSON file written
+//! atomically. Milestone 1 files (one pattern of 4 tracks) are converted on load.
+
+use crate::model::{Cell, Loop, Pattern, Project, Scale, ScaleKind};
+use crate::presets::Presets;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -6,19 +10,21 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
-    pub pattern: Pattern,
-    pub bpm_milli: u32,
+    pub project: Project,
+    pub presets: Presets,
 }
 
-impl Default for State {
-    fn default() -> Self {
-        State { pattern: Pattern::default(), bpm_milli: 120_000 }
+impl State {
+    pub fn new(instrument: &str) -> Self {
+        State { project: Project::new(instrument), presets: Presets::default() }
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum LoadOutcome {
     Loaded,
+    /// A Milestone 1 file was converted; the original was kept at this path.
+    Converted(PathBuf),
     Missing,
     /// The unreadable file was moved aside to this path.
     Corrupt(PathBuf),
@@ -26,12 +32,11 @@ pub enum LoadOutcome {
 
 /// Writes to a temp file, flushes it to disk, then renames it over the old file.
 /// A power cut at any point leaves either the complete old file or the complete new one.
-pub fn save_atomic(path: &Path, state: &State) -> io::Result<()> {
+pub fn save_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
-    let data = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
     {
         let mut f = File::create(&tmp)?;
-        f.write_all(&data)?;
+        f.write_all(data)?;
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
@@ -43,19 +48,73 @@ pub fn save_atomic(path: &Path, state: &State) -> io::Result<()> {
     Ok(())
 }
 
-pub fn load(path: &Path) -> (State, LoadOutcome) {
-    let data = match fs::read(path) {
-        Ok(d) => d,
-        Err(_) => return (State::default(), LoadOutcome::Missing),
-    };
-    match serde_json::from_slice(&data) {
-        Ok(s) => (s, LoadOutcome::Loaded),
-        Err(_) => {
-            let bad = path.with_extension("bad");
-            let _ = fs::rename(path, &bad);
-            (State::default(), LoadOutcome::Corrupt(bad))
+pub fn save_atomic(path: &Path, state: &State) -> io::Result<()> {
+    save_bytes(path, &serde_json::to_vec(state).map_err(io::Error::other)?)
+}
+
+// Milestone 1 layout.
+#[derive(Deserialize)]
+struct OldStep {
+    on: bool,
+    note: u8,
+    velocity: u8,
+}
+#[derive(Deserialize)]
+struct OldTrack {
+    steps: Vec<OldStep>,
+}
+#[derive(Deserialize)]
+struct OldPattern {
+    tracks: Vec<OldTrack>,
+}
+#[derive(Deserialize)]
+struct OldState {
+    pattern: OldPattern,
+    bpm_milli: u32,
+}
+
+/// Each track becomes a 32-step loop routed to the instrument of the same position. Notes
+/// become degrees of C chromatic, so they sound exactly as before.
+fn convert(old: OldState, instruments: &[String]) -> State {
+    let chromatic = Scale { root: 0, kind: ScaleKind::Chromatic };
+    let mut pattern = Pattern::new("pat1", chromatic);
+    pattern.length = 32;
+    for (t, track) in old.pattern.tracks.iter().enumerate() {
+        let dest = instruments.get(t).cloned().unwrap_or_default();
+        let mut lp = Loop::new(&format!("track{}", t + 1), &dest);
+        lp.length = 32;
+        for (s, st) in track.steps.iter().enumerate() {
+            let n = st.note as i16 - 60;
+            lp.on.set(s, Cell::Lock(st.on as i16));
+            lp.degree.set(s, Cell::Lock(n.rem_euclid(12) + 1));
+            lp.octave.set(s, Cell::Lock(n.div_euclid(12)));
+            lp.velocity.set(s, Cell::Lock(st.velocity as i16));
         }
+        pattern.loops.push(lp);
     }
+    let mut project = Project::with_pattern(pattern, chromatic);
+    project.tempo_milli = old.bpm_milli;
+    State { project, presets: Presets::default() }
+}
+
+/// `instruments` are the routing names, used for a fresh project and for conversion.
+pub fn load(path: &Path, instruments: &[String]) -> (State, LoadOutcome) {
+    let first = instruments.first().map(String::as_str).unwrap_or("");
+    let Ok(data) = fs::read(path) else {
+        return (State::new(first), LoadOutcome::Missing);
+    };
+    if let Ok(mut s) = serde_json::from_slice::<State>(&data) {
+        s.project.normalise();
+        return (s, LoadOutcome::Loaded);
+    }
+    if let Ok(old) = serde_json::from_slice::<OldState>(&data) {
+        let keep = path.with_extension("m1.json");
+        let _ = fs::copy(path, &keep);
+        return (convert(old, instruments), LoadOutcome::Converted(keep));
+    }
+    let bad = path.with_extension("bad");
+    let _ = fs::rename(path, &bad);
+    (State::new(first), LoadOutcome::Corrupt(bad))
 }
 
 /// Decides when to save: shortly after the last edit, but never later than `max_wait`
