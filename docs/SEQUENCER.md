@@ -1,7 +1,7 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 0.75
-**Stage:** Build, opened by the owner on 2026-12-10 for Milestone 2 (proof of concept). Discussion stage before that: 2026-11-18 to 2026-12-10.
+**Version:** 1.07
+**Stage:** Build, opened by the owner on 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules). Earlier: discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
 
@@ -75,6 +75,77 @@ Known directions:
   - Owner likes: a harmonic density control in the style of Mutable Instruments Marbles STEPS
     (from chromatic, remove notes until only the scale, then only its strongest degrees), and
     keyboard transpose (hold a key to transpose the running sequence live).
+- Modulation (direction agreed 2026-12-10, not scheduled):
+  - The loop list gets a Mod screen for the selected loop. It lists the loop's lanes (pitch,
+    velocity, length, drum, each CC lane); a selected lane gets an LFO-style modulator.
+  - Rate in beats (tempo-synced) or Hz (free). Shapes: the usual (sine, triangle, saw up and
+    down, square) plus random sample & hold. Depth -1..+1 of the lane's range. Offset.
+    Retrigger: off, step, or loop start. "Step" restarts only on steps that are on (play a
+    note); off steps leave the modulator running.
+  - Played value = the step's own value plus the modulator. On pitch it moves degrees, so the
+    result stays in the scale.
+  - Note lanes (pitch, velocity, length, drum) read the modulator when a step plays. CC lanes
+    stream it continuously between steps. Stepped behaviour comes from retrigger "step".
+  - Random sample & hold is seeded: it repeats the same values every pass until reseeded.
+  - System event lane (agreed 2026-12-10): each loop gets a lane whose steps hold internal
+    events from a list. First event: "reseed mod". Placed on step 1 it re-rolls every pass,
+    which gives full randomness. Reseeding is also available by hand while composing.
+    A reseed event names one target modulator, e.g. "reseed vel", "reseed cc74"; the others
+    keep their values.
+    In step mode F7 "Evt" is the event parameter. Its presets are generated from the loop's
+    modulators ("reseed vel", "reseed cc74"); no value entry, nothing to store. A step can
+    hold several events: a step key adds the selected event, holding Del removes only the
+    selected event from the step.
+    Manual: with F7 selected, Return fires the selected event at once (e.g. re-roll until the
+    result is good).
+    Open: further events.
+- Swing (direction agreed 2026-12-10, basic only): each pattern has a swing amount for all its
+  loops; a loop can override it (override off by default). Set in the pattern screen (pattern
+  amount) and for the selected loop (override). Swing delays every second step (16ths).
+  Amount (agreed 2026-12-10): 50 % (straight) to 75 %, the share of a step pair the first
+  step takes.
+- Ratchets (agreed 2026-12-10): a step parameter (F8 in step mode). The F-key cycles the
+  number of hits; Home cycles the velocity ramp (none, up, down, random); End cycles the pitch
+  ramp (none, up, down). No ratchet chance: chance comes later for all steps.
+  Details (agreed 2026-12-10): hit counts 1, 2, 3, 4, 6, 8. The pitch ramp moves one scale
+  degree per hit. The ramps are a fixed set made in code; more ramps are added in code when
+  needed, with no interface to edit them.
+- Routing and MIDI channels (agreed 2026-12-10): loops keep sending to named instruments
+  (name, port, channel). The instrument list gets a full routing screen, reached from the
+  project screen, instead of editing the routing file by hand.
+  Stored per project. A rig (a whole instrument list) can be stored in the library and
+  opened into another project. Opening a rig replaces the project's instrument list. Loops
+  whose instrument name is not in the new list stay silent until the rig is fixed.
+- Drum loops (agreed 2026-12-10): a dedicated loop type. One drum loop holds several voices
+  (kick, snare, hats...), each a row of steps, all sent to the loop's one instrument. Chosen
+  over separate loops per voice for the overview of the whole kit and voices that can
+  interact (e.g. choke). Each voice has the full set of step parameters and modulators, and
+  can be routed to its own instrument, and has its own length.
+  So a voice is an ordinary loop, and a drum loop is a loop group: ordinary loops with an
+  extended interface (an overview of all voices) and links between them (e.g. choke).
+  Groups work for any loops (chord voices, a bass with its accent loop); drums are the first
+  use. The group overview is the step editor with each voice shrunk to one row (2 characters
+  per step); keys, F-keys, drawers and Home/End work on the selected voice.
+  Voice selection: F9 is the voice stack (first press opens the voice drawer, further
+  presses cycle); Up/Down also move between voices. Key assignments get reordered and
+  cleaned up later, once more features are in.
+  Building a group: in the loop list you add a group as its own entry, then add voices inside
+  it.
+  Choke: each voice can have a choke group number. When a voice plays, the engine sends a
+  note-off to any other voice of the same group with the same number that is still sounding.
+- Tab (agreed 2026-12-10): system-wide switch between more and less detail. Step mode's
+  4 x 8 / 2 x 16 switch is the first case; in a loop group it switches between the overview
+  and the selected voice's full step editor.
+- `^` (agreed 2026-12-10): always "enter edit" for the selected element, on every screen. The
+  managers' F8 edit goes away, freeing F8. `^` only enters: Esc alone leaves every editor,
+  step mode included (replaces "`^` exits step mode" below; Esc still closes an open drawer
+  first).
+- Parameter dimensions rule (agreed 2026-12-10): the F-key cycles a parameter's primary
+  value. With one additional dimension, Home and End step it down and up (pitch: octave;
+  CC: mode). With two additional dimensions, Home cycles the first and End the second
+  (ratchet: velocity ramp, pitch ramp). The built Milestone 2 behaviour already fits.
+  Implementation: each parameter declares its additional dimensions, and the key handling
+  follows from their count. No per-parameter special cases or flags.
 - Structure and naming (agreed 2026-11-19/20):
   - **Loop:** a run of steps with its own step counter, length and destination (synth on a
     MIDI port and channel). Any type: notes, drums, continuous modulation, and so on.
@@ -391,6 +462,76 @@ sound.
 - Follow-up candidate: real-time priority for the engine (unit change: CPUSchedulingPolicy or
   LimitRTPRIO) to bring lateness back towards the 1.7 ms of Milestone 1.
 
+## 6a. Milestone 3: generative basics (build opened 2026-12-10)
+Scope: parameter dimensions rule, ratchets, modulation with the event lane, swing, solid on
+bars, real-time priority (all from section 3 and the Notes).
+
+**Status 2026-12-10: built and deployed; owner checks pending.**
+- Key map additions. Loop list: F6 Mod screen, F7 loop swing (typed 50..75, `-` follows the
+  pattern), F8 pattern swing. Mod screen: Up/Down select a lane, F1 add or remove its
+  modulator, F2 shape, F3 rate (typed: `4` or `0.25` = beats per cycle, `2hz` = Hz), F4
+  depth and F5 offset (typed -1..1), F6 retrigger, F7 reseed. Step mode: F7 Evt, F8 Rtch.
+- Choices made while building:
+  - Rate in beats means the length of one cycle in beats.
+  - Modulator span at depth 1: pitch one octave of home-scale degrees, velocity and CC 127,
+    length 24 ticks (4 steps), drum 12 semitones.
+  - Velocity ramps run between 40 % and 100 % of the step's velocity; "random" picks within
+    that range. Ratchet hits share the step evenly; each hit is at most one spacing long.
+    The pitch ramp does not move drum notes.
+  - Swing counts steps from the pattern start, and moves everything on a loop's swung step
+    (CC values too). Modulated CC lanes send at clock rate (24 per beat), only on change.
+  - Random values restart from the seed at every loop start; a reseed event or a new seed
+    (Return on F7, F7 on the Mod screen) takes effect from the next step.
+  - Removing a modulator also removes its reseed events.
+  - Notes and CCs now leave through a fixed-size timed queue (1024 entries, no allocation).
+  - The deploy script installs a changed unit into the card's root (`/media/root-ro`,
+    remounted writable for the copy) and into the running overlay.
+  - Older state files load unchanged; only the saved octave selection resets to 0.
+- Verified: 59 automated tests on Windows (ratchet timing and ramps, swing, sine and random
+  modulators, reseed per pass, CC streaming, older state file, all new keys). The Pi's real
+  state file loads. Timing on the Pi with the new engine, pattern playing, 6 windows of 10 s:
+  normal priority worst lateness 5.5 to 13.2 ms, frames up to 11 ms; FIFO priority 40 worst
+  lateness 0.42 to 0.52 ms, frames under 0.9 ms. The service now runs in that class.
+- Reboot 2026-12-10: the engine came back in FIFO class priority 40, root on overlay with the
+  card read-only, state loaded, Laptop port connected.
+- Not verified: the new features by ear on the laptop; the deploy script's remount retry (the
+  first remount failed as busy, a manual retry worked, the retry loop was added after).
+
+## 6b. Milestone 4: routing and loop groups (build opened 2026-12-10)
+Scope: per-project routing with a routing screen and library rigs, loop groups with choke,
+the `^` / Esc / Tab rules (all from section 3).
+
+**Status 2026-12-10: built and deployed; owner checks pending.**
+- Key map changes. Managers: `^` edits (F8 Edit removed). Home: F4 routing screen. Routing:
+  Up/Down select, F1 add, F2 or Del delete, F3 rename (loops follow), F4 port (cycles the
+  ports that exist), F5 port typed, F6 channel, F7 store the rig in the library, F8 open a
+  rig (Return opens). Loop list: F9 add a group, F1 on a group or voice row adds a voice, F10
+  choke number of a voice (1..9, `-` none), Del or F2 on a group row removes the group with
+  its voices, `^` on a group row opens its overview. Group overview: step mode keys on the
+  selected voice, Up/Down and F9 (voice stack) select the voice, Tab switches to the voice's
+  own editor and back. Step mode: `^` no longer leaves; Esc does.
+- Choices made while building:
+  - Loops per pattern raised from 16 to 32, so a kit fits beside other loops.
+  - The loop list shows loops of their own first, then each group with its voices.
+  - Overview: 2 characters per step in groups of four; on steps as one solid cell; values
+    longer than 2 characters show as `**` (own value) or `..` (default).
+  - A voice's Tab goes to its own 4 x 8 editor; a loop of its own still switches 4 x 8 /
+    2 x 16 with Tab.
+  - A port chosen with F4 is stored without ALSA's numbers ("rtpmidid:Laptop"), which can
+    change between boots. Ports are matched by name part, as in the routing file.
+  - A project without instruments (older files) gets the routing file's list at start; the
+    routing file is now only that default rig.
+  - While the rig changes, outputs are closed (notes released) until the port watcher has
+    reopened them for the new list, so no note reaches a wrong channel.
+  - Deleting an instrument is allowed; loops sending to it stay silent.
+- Verified: 68 automated tests on Windows (choke timing, routing by name and rename, group
+  rows and removal, rig store and open, overview drawing, all new keys). On the Pi: state
+  loaded, instruments filled from the routing file, engine in FIFO class; the routing screen
+  over the network shows the connected port; a channel change and its undo each reopened
+  the outputs.
+- Not verified: the channel change in the MIDI bytes; groups and choke by ear; the
+  remount retry in the deploy script (no unit changed in this deploy).
+
 ## 7. Device mapping layer (agreed 2026-11-18)
 Hardware details (BCR32 included) are unknown, so the engine never sees raw device MIDI.
 - **Input:** a per-device profile file translates raw MIDI into engine actions, e.g.
@@ -415,8 +556,45 @@ then removed from this list.
 - Pi clock after boot: the Zero has no battery clock and the read-only root keeps the saved time
   from advancing, so the clock starts at the last writable boot until network time corrects it.
   Log timestamps from the first seconds after boot are wrong. Harmless for the music.
+- Pi console on a 1024 x 768 monitor (owner approved 2026-12-10): console font 12 x 24
+  (e.g. Terminus) in `/etc/default/console-setup`, giving 85 x 32 characters for the 80 x 24
+  screen. Engine unit gets `--tty /dev/tty1 --keyboard auto`; the login prompt on tty1 is
+  turned off. Root changes go through the deploy script's remount. Verify with the monitor
+  and keyboard plugged in.
 
 ## Changelog
+- 1.07 (2026-12-10): Note: Pi console on 1024 x 768 with a 12 x 24 font.
+- 1.06 (2026-12-10): Milestone 4 built and deployed.
+- 1.05 (2026-12-10): Build stage opened for Milestone 4.
+- 1.04 (2026-12-10): Choke by group numbers.
+- 1.03 (2026-12-10): Groups are added in the loop list, voices added inside.
+- 1.02 (2026-12-10): Voice selection keys; key map cleanup planned.
+- 1.01 (2026-12-10): ^ only enters; Esc alone leaves.
+- 1.00 (2026-12-10): Group overview; Tab as detail switch; ^ as enter edit everywhere.
+- 0.99 (2026-12-10): Loop groups for any loops, drums first.
+- 0.98 (2026-12-10): Voices have own length; drum loop = loop group.
+- 0.97 (2026-12-10): Drum voices: full step parameters, own routing.
+- 0.96 (2026-12-10): Dedicated drum loops with voice rows.
+- 0.95 (2026-12-10): Opening a rig replaces the list; unmatched loops stay silent.
+- 0.94 (2026-12-10): Routing per project; rigs in the library.
+- 0.93 (2026-12-10): Back to discussion; routing screen from the project screen.
+- 0.92 (2026-12-10): Reboot with the real-time unit verified.
+- 0.91 (2026-12-10): Milestone 3 built and deployed; Notes items done.
+- 0.90 (2026-12-10): Build stage opened for Milestone 3.
+- 0.89 (2026-12-10): Swing range, ratchet details and fixed ramps; real-time priority to Notes.
+- 0.88 (2026-12-10): Note corrected: on steps drawn as a solid bar across the field, ASCII.
+- 0.87 (2026-12-10): Note: solid block for steps that are on.
+- 0.86 (2026-12-10): Home/End rule refined by number of dimensions; implementation note.
+- 0.85 (2026-12-10): Ratchets; Home and End each cycle one parameter dimension.
+- 0.84 (2026-12-10): Swing per pattern with per-loop override.
+- 0.83 (2026-12-10): Return fires the selected event by hand.
+- 0.82 (2026-12-10): Several events per step.
+- 0.81 (2026-12-10): Events entered with F7 in step mode.
+- 0.80 (2026-12-10): Reseed targets one named modulator.
+- 0.79 (2026-12-10): Seeded sample & hold; system event lane with reseed.
+- 0.78 (2026-12-10): Step retrigger only on steps that are on.
+- 0.77 (2026-12-10): Modulation direction: Mod screen, LFO per lane, CC lanes stream.
+- 0.76 (2026-12-10): Back to discussion stage (owner).
 - 0.75 (2026-12-10): On/off is a toggle without presets.
 - 0.74 (2026-12-10): Owner confirmed sound on the laptop.
 - 0.73 (2026-12-10): Milestone 2 built and deployed; key map, choices and verification recorded.
