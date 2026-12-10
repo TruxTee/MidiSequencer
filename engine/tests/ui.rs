@@ -1,18 +1,20 @@
 use seq_engine::control::Control;
 use seq_engine::keys::{self, KeyEvent, KeyKind};
 use seq_engine::library::Library;
-use seq_engine::model::{Cell, Kind, SlotRef};
-use seq_engine::presets::{CcMode, Param};
-use seq_engine::screen::Screen;
+use seq_engine::model::{Cell, Instrument, Kind, Rate, Retrigger, Shape, SlotRef, SysEvent, Target};
+use seq_engine::presets::{CcMode, Dim, Param};
+use seq_engine::screen::{Screen, BLACK, GREEN};
 use seq_engine::sequencer::{Event, Sequencer, Source};
 use seq_engine::state::State;
 use seq_engine::ui::{App, View};
 
 fn app() -> App {
-    let seq = Sequencer::new(120_000, vec!["a".into(), "b".into()]);
+    let seq = Sequencer::new(120_000);
     let dir = std::env::temp_dir().join(format!("seq-ui-{}-{}", std::process::id(), rand_id()));
     std::fs::create_dir_all(&dir).unwrap();
-    App::new(State::new("a"), seq, Library::load(&dir))
+    let mut st = State::new("a");
+    st.project.instruments = ["a", "b"].iter().map(|n| Instrument { name: n.to_string(), port: "x".into(), channel: 1 }).collect();
+    App::new(st, seq, Library::load(&dir))
 }
 
 fn rand_id() -> u32 {
@@ -50,6 +52,12 @@ fn f(n: u16) -> u16 {
     if n <= 10 { keys::F1 + n - 1 } else if n == 11 { keys::F11 } else { keys::F12 }
 }
 
+fn screen_cell(a: &App, x: usize, y: usize) -> seq_engine::screen::Cell {
+    let mut s = Screen::default();
+    a.render(0, &mut s);
+    s.cell(x, y)
+}
+
 fn screen(a: &App) -> Vec<String> {
     let mut s = Screen::default();
     a.render(0, &mut s);
@@ -58,7 +66,7 @@ fn screen(a: &App) -> Vec<String> {
 
 /// Home -> pattern manager -> edit a1 -> loop list -> step mode on loop1.
 fn into_step_mode(a: &mut App) {
-    taps(a, &[f(1), f(8), keys::CIRCUMFLEX]);
+    taps(a, &[f(1), keys::CIRCUMFLEX, keys::CIRCUMFLEX]);
     assert_eq!(a.view, View::Step);
 }
 
@@ -111,7 +119,7 @@ fn return_enters_a_value_that_becomes_a_new_global_preset() {
     tap(&mut a, keys::ENTER);
     assert_eq!(a.presets.cc.last(), Some(&(71, 99)));
     tap(&mut a, keys::END); // lock -> latch
-    assert_eq!(a.presets.cc_mode, CcMode::Latch);
+    assert_eq!(CcMode::from_index(a.presets.dim(Dim::CcMode)), CcMode::Latch);
     tap(&mut a, 4); // step 3
     assert_eq!(loop1(&a).cc_lane(71).unwrap().cell(2), Cell::Latch(99));
     tap(&mut a, keys::BACKSPACE); // deletes the selected preset
@@ -150,7 +158,7 @@ fn encoder_turns_set_values_and_pitch_rolls_into_the_next_octave() {
 fn editing_a_pattern_plays_it_and_leaving_plays_the_song() {
     let mut a = app();
     assert_eq!(a.seq.source(), Source::Song(SlotRef::FIRST));
-    taps(&mut a, &[f(1), f(8)]);
+    taps(&mut a, &[f(1), keys::CIRCUMFLEX]);
     assert_eq!(a.seq.source(), Source::Pattern(SlotRef::FIRST));
     tap(&mut a, keys::ESC);
     assert_eq!(a.seq.source(), Source::Song(SlotRef::FIRST));
@@ -225,7 +233,7 @@ fn library_store_and_open_into_an_empty_slot() {
 #[test]
 fn loop_list_adds_names_and_lengths() {
     let mut a = app();
-    taps(&mut a, &[f(1), f(8), f(1)]);
+    taps(&mut a, &[f(1), keys::CIRCUMFLEX, f(1)]);
     for _ in 0..5 {
         tap(&mut a, keys::BACKSPACE);
     }
@@ -272,13 +280,19 @@ fn step_screen_shows_grid_selection_line_and_fkeys() {
     let mut a = app();
     into_step_mode(&mut a);
     tap(&mut a, 2); // step 1 on
-    let s = screen(&a);
+    let mut sc = Screen::default();
+    a.render(0, &mut sc);
+    let s: Vec<String> = (0..24).map(|y| sc.row(y)).collect();
     assert!(s[0].contains("STEP EDITOR"));
-    assert!(s[5].starts_with("X "), "{:?}", s[5]); // value row of step 1
+    // Step 1 on: a solid bar of 9 cells on its value row, plain ASCII spaces; step 2 off: ".".
+    assert!((0..9).all(|x| sc.cell(x, 5).ch == ' ' && sc.cell(x, 5).bg == GREEN), "{:?}", s[5]);
+    assert_eq!(sc.cell(9, 5).bg, BLACK);
+    assert_eq!(sc.cell(10, 5).ch, '.');
     assert!(s[22].starts_with("tggl  1"), "{:?}", s[22]);
     tap(&mut a, 2); // the same key again: off
     assert_eq!(loop1(&a).on.cell(0), Cell::Lock(0));
-    assert!(s[23].contains("Ptch"));
+    assert_eq!(screen_cell(&a, 0, 5).ch, '.');
+    assert!(s[23].contains("Ptch") && s[23].contains("7Evt") && s[23].contains("8Rtch"), "{:?}", s[23]);
 }
 
 #[test]
@@ -307,4 +321,242 @@ fn key_wire_format_round_trips() {
     assert_eq!(keys::step_key(52), None); // . is transport
     assert_eq!(keys::qwertz_char(21, false), Some('z')); // German Z sits where US has Y
     assert_eq!(keys::qwertz_char(44, true), Some('Y'));
+}
+
+#[test]
+fn one_extra_dimension_steps_two_extra_dimensions_cycle() {
+    let mut a = app();
+    into_step_mode(&mut a);
+    tap(&mut a, f(2)); // pitch: one dimension, octave
+    taps(&mut a, &[keys::END; 5]);
+    assert_eq!(a.presets.dim(Dim::Octave), 3, "stepping stops at the top");
+    taps(&mut a, &[keys::HOME; 9]);
+    assert_eq!(a.presets.dim(Dim::Octave), -3, "and at the bottom");
+    tap(&mut a, f(8)); // ratchet: two dimensions, velocity ramp and pitch ramp
+    assert_eq!(a.param, Param::Ratchet);
+    taps(&mut a, &[keys::HOME; 2]);
+    assert_eq!((a.presets.dim(Dim::VelRamp), a.presets.dim(Dim::PitchRamp)), (2, 0));
+    taps(&mut a, &[keys::HOME; 2]);
+    assert_eq!(a.presets.dim(Dim::VelRamp), 0, "Home cycles round");
+    tap(&mut a, keys::HOME);
+    tap(&mut a, keys::END);
+    tap(&mut a, f(8)); // hits: 1 -> 2
+    tap(&mut a, 2); // step 1
+    let l = loop1(&a);
+    assert_eq!((l.ratchet.cell(0), l.ratchet_vel.cell(0), l.ratchet_pitch.cell(0)), (Cell::Lock(2), Cell::Lock(1), Cell::Lock(1)));
+    assert!(screen(&a)[5].starts_with("x2/^"), "{:?}", screen(&a)[5]);
+    tap(&mut a, f(1)); // On has no extra dimension: Home does nothing
+    let before = a.presets.clone();
+    tap(&mut a, keys::HOME);
+    assert_eq!(a.presets, before);
+}
+
+/// Loop list -> Mod screen, toggles the modulator on lane row `row`, back to the loop list.
+fn toggle_mod(a: &mut App, row: usize) {
+    tap(a, f(6));
+    assert_eq!(a.view, View::Mods);
+    taps(a, &vec![keys::DOWN; row]);
+    tap(a, f(1));
+    tap(a, keys::ESC);
+    assert_eq!(a.view, View::Loops);
+}
+
+#[test]
+fn event_lane_places_reseeds_from_the_loops_modulators() {
+    let mut a = app();
+    into_step_mode(&mut a);
+    tap(&mut a, f(7));
+    tap(&mut a, 4); // step 3: no modulators yet
+    assert!(loop1(&a).events[2].is_empty());
+    assert!(screen(&a)[21].contains("no modulators"));
+    tap(&mut a, keys::CIRCUMFLEX);
+    assert_eq!(a.view, View::Step, "^ does not leave step mode");
+    taps(&mut a, &[keys::ESC, keys::ESC]); // the first Esc closes the open drawer
+    assert_eq!(a.view, View::Loops);
+    toggle_mod(&mut a, 1); // vel
+    toggle_mod(&mut a, 0); // pitch
+    tap(&mut a, keys::CIRCUMFLEX);
+    assert_eq!(a.param, Param::Event, "step mode remembers the parameter");
+    tap(&mut a, 4);
+    tap(&mut a, f(7)); // next choice: the pitch reseed
+    tap(&mut a, 4);
+    tap(&mut a, 4); // already there: not added twice
+    let rv = SysEvent::Reseed(Target::Velocity);
+    let rp = SysEvent::Reseed(Target::Pitch);
+    assert_eq!(loop1(&a).events[2], [rv, rp]);
+    assert!(screen(&a)[5].contains("2 ev"));
+    ev(&mut a, keys::DELETE, KeyKind::Press);
+    tap(&mut a, 4);
+    ev(&mut a, keys::DELETE, KeyKind::Release);
+    assert_eq!(loop1(&a).events[2], [rv], "Del removes only the selected event");
+    let seed = loop1(&a).mods[1].seed;
+    a.key(KeyEvent { code: keys::ENTER, kind: KeyKind::Press }, 987_654_321, &mut |_, _| {});
+    assert_ne!(loop1(&a).mods[1].seed, seed, "Return reseeds the selected modulator");
+    assert_eq!(loop1(&a).mods[1].target, Target::Pitch);
+}
+
+#[test]
+fn mod_screen_sets_shape_rate_depth_and_removing_a_mod_removes_its_events() {
+    let mut a = app();
+    taps(&mut a, &[f(1), keys::CIRCUMFLEX]);
+    tap(&mut a, f(6));
+    tap(&mut a, keys::DOWN); // vel
+    tap(&mut a, f(1));
+    tap(&mut a, f(2)); // sine -> triangle
+    tap(&mut a, f(3));
+    typ(&mut a, "2hz");
+    tap(&mut a, keys::ENTER);
+    tap(&mut a, f(4));
+    typ(&mut a, "-0.5");
+    tap(&mut a, keys::ENTER);
+    tap(&mut a, f(6)); // retrigger off -> step
+    let m = loop1(&a).mods[0];
+    assert_eq!((m.target, m.shape, m.rate, m.depth, m.retrigger), (Target::Velocity, Shape::Triangle, Rate::Hz(200), -50, Retrigger::Step));
+    assert!(screen(&a)[6].contains("tri") && screen(&a)[6].contains("2hz") && screen(&a)[6].contains("-0.50"), "{:?}", screen(&a)[6]);
+    tap(&mut a, f(4));
+    typ(&mut a, "3");
+    tap(&mut a, keys::ENTER);
+    assert_eq!(loop1(&a).mods[0].depth, -50, "out of range: refused");
+    a.project.patterns.get_mut(SlotRef::FIRST).unwrap().loops[0].events[0].push(SysEvent::Reseed(Target::Velocity));
+    tap(&mut a, f(1));
+    assert!(loop1(&a).mods.is_empty());
+    assert!(loop1(&a).events[0].is_empty());
+}
+
+#[test]
+fn swing_is_typed_for_the_pattern_and_per_loop() {
+    let mut a = app();
+    taps(&mut a, &[f(1), keys::CIRCUMFLEX]);
+    tap(&mut a, f(8));
+    taps(&mut a, &[keys::BACKSPACE; 2]);
+    typ(&mut a, "60");
+    tap(&mut a, keys::ENTER);
+    tap(&mut a, f(7));
+    tap(&mut a, keys::BACKSPACE);
+    typ(&mut a, "70");
+    tap(&mut a, keys::ENTER);
+    let p = a.project.patterns.get(SlotRef::FIRST).unwrap();
+    assert_eq!((p.swing, p.loops[0].swing), (60, Some(70)));
+    tap(&mut a, f(8));
+    taps(&mut a, &[keys::BACKSPACE; 2]);
+    typ(&mut a, "80");
+    tap(&mut a, keys::ENTER);
+    assert_eq!(a.project.patterns.get(SlotRef::FIRST).unwrap().swing, 60, "80 is out of range");
+    tap(&mut a, f(7));
+    taps(&mut a, &[keys::BACKSPACE; 2]);
+    typ(&mut a, "-");
+    tap(&mut a, keys::ENTER);
+    assert_eq!(loop1(&a).swing, None, "- follows the pattern again");
+}
+
+/// Types into a pre-filled entry: clears it first.
+fn enter(a: &mut App, text: &str) {
+    taps(a, &[keys::BACKSPACE; 12]);
+    typ(a, text);
+    tap(a, keys::ENTER);
+}
+
+#[test]
+fn managers_enter_edit_with_circumflex_and_f8_no_longer_does() {
+    let mut a = app();
+    taps(&mut a, &[f(1), f(8)]);
+    assert_eq!(a.view, View::Manager(Kind::Pattern));
+    tap(&mut a, keys::CIRCUMFLEX);
+    assert_eq!(a.view, View::Loops);
+}
+
+#[test]
+fn a_group_is_added_filled_with_voices_and_edited_in_its_overview() {
+    let mut a = app();
+    taps(&mut a, &[f(1), keys::CIRCUMFLEX]);
+    tap(&mut a, f(9));
+    enter(&mut a, "kit");
+    tap(&mut a, keys::CIRCUMFLEX);
+    assert_eq!(a.view, View::Loops, "an empty group cannot be entered");
+    for name in ["kick", "hat", "ohat"] {
+        tap(&mut a, f(1)); // on the group row or one of its voices: a new voice
+        enter(&mut a, name);
+    }
+    let p = a.project.patterns.get(SlotRef::FIRST).unwrap();
+    assert_eq!(p.groups.len(), 1);
+    assert_eq!(p.voices(0).map(|i| p.loops[i].name.as_str()).collect::<Vec<_>>(), ["kick", "hat", "ohat"]);
+    assert!(p.voices(0).all(|i| p.loops[i].dest == "a"));
+    tap(&mut a, f(10)); // choke on the selected voice, ohat
+    enter(&mut a, "1");
+    assert_eq!(a.project.patterns.get(SlotRef::FIRST).unwrap().loops[3].choke, Some(1));
+
+    tap(&mut a, keys::UP);
+    tap(&mut a, keys::UP);
+    tap(&mut a, keys::UP); // the group row
+    tap(&mut a, keys::CIRCUMFLEX);
+    assert_eq!(a.view, View::Group);
+    let voice = |a: &App| a.project.patterns.get(SlotRef::FIRST).unwrap().loops.iter().position(|l| l.on.value(0) != 0);
+    tap(&mut a, 2); // On: step 1 of the first voice, kick
+    assert_eq!(voice(&a), Some(1));
+    tap(&mut a, keys::DOWN);
+    tap(&mut a, 3); // step 2 of hat
+    let hat = &a.project.patterns.get(SlotRef::FIRST).unwrap().loops[2];
+    assert_eq!((hat.name.as_str(), hat.on.cell(1)), ("hat", Cell::Lock(1)));
+    // Overview rows: kick on step 1 and hat on step 2 as one solid cell each.
+    let mut sc = Screen::default();
+    a.render(0, &mut sc);
+    assert!(sc.row(4).starts_with("kick") && sc.row(5).starts_with("hat"));
+    assert_eq!((sc.cell(9, 4).bg, sc.cell(10, 4).bg, sc.cell(11, 5).bg), (GREEN, BLACK, GREEN));
+    assert_eq!(sc.cell(11, 4).ch, '.');
+
+    tap(&mut a, f(9)); // voice stack: first press opens the drawer
+    assert!(screen(&a)[20].contains("ohat") || screen(&a)[19].contains("ohat"));
+    tap(&mut a, f(9)); // second press: next voice
+    assert_eq!(a.project.patterns.get(SlotRef::FIRST).unwrap().loops[3].name, "ohat");
+    tap(&mut a, 4); // step 3 of ohat
+    assert_eq!(a.project.patterns.get(SlotRef::FIRST).unwrap().loops[3].on.cell(2), Cell::Lock(1));
+
+    tap(&mut a, keys::TAB);
+    assert_eq!(a.view, View::Step, "Tab: more detail, the voice's own editor");
+    assert!(screen(&a)[2].contains("loop ohat"));
+    tap(&mut a, keys::TAB);
+    assert_eq!(a.view, View::Group, "Tab again: back to the overview");
+    tap(&mut a, keys::ESC);
+    assert_eq!(a.view, View::Loops);
+}
+
+#[test]
+fn routing_screen_edits_instruments_and_rigs_replace_them() {
+    let mut a = app();
+    a.ports = vec!["rtpmidid:Laptop 130:0".into(), "Midi Through:Port-0 14:0".into()];
+    tap(&mut a, f(4));
+    assert_eq!(a.view, View::Routing);
+    assert!(screen(&a)[5].contains("a ") && screen(&a)[5].contains("missing"));
+    tap(&mut a, f(4)); // port: the first port that exists, without its numbers
+    assert_eq!(a.project.instruments[0].port, "rtpmidid:Laptop");
+    assert!(screen(&a)[5].contains("rtpmidid:Laptop 130:0"));
+    tap(&mut a, f(6));
+    enter(&mut a, "10");
+    assert_eq!(a.project.instruments[0].channel, 10);
+    tap(&mut a, f(6));
+    enter(&mut a, "17");
+    assert_eq!(a.project.instruments[0].channel, 10, "17 is refused");
+    tap(&mut a, f(3));
+    enter(&mut a, "drums");
+    assert_eq!(a.project.instruments[0].name, "drums");
+    assert_eq!(loop1(&a).dest, "drums", "loops follow a rename");
+    tap(&mut a, f(1));
+    enter(&mut a, "synth");
+    assert_eq!(a.project.instruments.len(), 3);
+    tap(&mut a, f(7));
+    enter(&mut a, "studio");
+    assert_eq!(a.writes.len(), 1);
+
+    tap(&mut a, f(2)); // delete synth
+    tap(&mut a, keys::UP);
+    tap(&mut a, f(2)); // delete b
+    tap(&mut a, keys::UP);
+    tap(&mut a, f(2)); // delete drums: loop1 now silent
+    assert!(a.project.instruments.is_empty());
+    tap(&mut a, f(8));
+    assert_eq!(a.view, View::Rigs);
+    tap(&mut a, keys::ENTER);
+    assert_eq!(a.view, View::Routing);
+    let names: Vec<&str> = a.project.instruments.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["drums", "b", "synth"]);
 }

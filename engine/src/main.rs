@@ -8,6 +8,7 @@ use seq_engine::control::{Feedback, Profile};
 use seq_engine::keys::KeyEvent;
 use seq_engine::library::Library;
 use seq_engine::midi::{Outputs, Routing};
+use seq_engine::model::Instrument;
 use seq_engine::ports::{wiring, Wiring};
 use seq_engine::remote::{self, Display};
 use seq_engine::screen::Screen;
@@ -70,8 +71,9 @@ fn port_names<T: midir::MidiIO>(io: &T) -> Vec<String> {
     io.ports().iter().filter_map(|p| io.port_name(p).ok()).collect()
 }
 
-/// Lists ports off the timing thread and reports the wanted wiring whenever it changes.
-fn spawn_watcher(profile: Profile, routing: Routing, tx: SyncSender<Wiring>) {
+/// Lists ports off the timing thread and reports the wanted wiring whenever it changes. A new
+/// instrument list (the project's rig was edited) arrives on `rigs`.
+fn spawn_watcher(profile: Profile, mut instruments: Vec<Instrument>, rigs: Receiver<Vec<Instrument>>, tx: SyncSender<Wiring>) {
     std::thread::spawn(move || {
         let (Ok(inp), Ok(out)) = (midir::MidiInput::new("seq-engine-scan"), midir::MidiOutput::new("seq-engine-scan"))
         else {
@@ -80,7 +82,12 @@ fn spawn_watcher(profile: Profile, routing: Routing, tx: SyncSender<Wiring>) {
         };
         let mut last: Option<Wiring> = None;
         loop {
-            let w = wiring(&port_names(&inp), &port_names(&out), &profile, &routing);
+            if let Some(r) = rigs.try_iter().last() {
+                instruments = r;
+                // Always report after a rig change: the main loop is waiting to reconnect.
+                last = None;
+            }
+            let w = wiring(&port_names(&inp), &port_names(&out), &profile, &instruments);
             if last.as_ref() != Some(&w) {
                 if tx.send(w.clone()).is_err() {
                     return;
@@ -123,10 +130,10 @@ struct Io {
 impl Io {
     /// Reconnects the parts whose port changed. Returns true if the feedback port is new, so
     /// the caller resends the whole surface.
-    fn apply(&mut self, w: Wiring, routing: &Routing, in_tx: &SyncSender<Input>) -> bool {
+    fn apply(&mut self, w: Wiring, instruments: &[Instrument], in_tx: &SyncSender<Input>) -> bool {
         let label = |p: &Option<String>| p.clone().unwrap_or_else(|| "none".into());
-        if w.outputs != self.wiring.outputs {
-            let (outputs, warnings) = Outputs::open(routing, &w.outputs);
+        if w.outputs != self.wiring.outputs || w.channels != self.wiring.channels {
+            let (outputs, warnings) = Outputs::open(instruments, &w.outputs);
             self.outputs = outputs;
             // Notes left hanging while the port was gone, or by a crash, stop here.
             self.outputs.all_notes_off();
@@ -187,8 +194,13 @@ fn main() {
     let routing: Routing = read_json(&routing_path);
     let profile: Profile = read_json(&profile_path);
     profile.validate().unwrap_or_else(|e| panic!("profile {}: {e}", profile_path.display()));
-    let (state, outcome) = load(&state_path, &routing.names());
+    let (mut state, outcome) = load(&state_path, &routing.names());
     println!("state {}: {:?}", state_path.display(), outcome);
+    // The routing file is the default rig for projects that have none yet.
+    if state.project.instruments.is_empty() {
+        state.project.instruments = routing.instruments.clone();
+        println!("instruments from {}", routing_path.display());
+    }
     let library_dir = library_dir.unwrap_or_else(|| state_path.with_file_name("library"));
     if let Err(e) = std::fs::create_dir_all(&library_dir) {
         eprintln!("library {}: {e}", library_dir.display());
@@ -199,7 +211,8 @@ fn main() {
     let (in_tx, in_rx) = sync_channel::<Input>(256);
     let (key_tx, key_rx) = sync_channel::<KeyEvent>(256);
     let (wiring_tx, wiring_rx) = sync_channel::<Wiring>(4);
-    spawn_watcher(profile.clone(), routing.clone(), wiring_tx);
+    let (rig_tx, rig_rx) = sync_channel::<Vec<Instrument>>(4);
+    spawn_watcher(profile.clone(), state.project.instruments.clone(), rig_rx, wiring_tx);
 
     // Keys come from their own threads; forward them into the one input queue.
     {
@@ -247,21 +260,24 @@ fn main() {
 
     // Every field starts disconnected, so the first wiring report connects all that exists.
     let mut io = Io {
-        wiring: Wiring { controller_in: None, feedback: None, outputs: Vec::new() },
+        wiring: Wiring::default(),
         outputs: Outputs::none(),
         input: None,
         feedback: None,
     };
     let first = wiring_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
-    let mut needs_refresh = io.apply(first, &routing, &in_tx);
+    let mut rig = state.project.instruments.clone();
+    let ports_now = first.available.clone();
+    let mut needs_refresh = io.apply(first, &rig, &in_tx);
     if io.wiring.controller_in.is_none() {
         println!("warning: no controller input matching '{}' yet; waiting for it", profile.port);
     }
 
     let t0 = Instant::now();
     let now = || t0.elapsed().as_nanos() as u64;
-    let seq = Sequencer::new(state.project.tempo_milli, routing.names());
+    let seq = Sequencer::new(state.project.tempo_milli);
     let mut app = App::new(state, seq, library);
+    app.ports = ports_now;
     let mut screen = Screen::default();
     let mut last_frame = 0u64;
     let mut last_view = app.view;
@@ -274,8 +290,21 @@ fn main() {
     let snapshot = |app: &App| serde_json::to_vec(&app.state()).unwrap_or_default();
 
     while now() < end && !QUIT.load(Ordering::Relaxed) {
+        if app.project.instruments != rig {
+            rig = app.project.instruments.clone();
+            // Instrument numbers may have moved: stay silent until the outputs are reopened
+            // for the new list, rather than play to the wrong channel.
+            io.outputs.all_notes_off();
+            io.outputs = Outputs::none();
+            io.wiring.outputs.clear();
+            io.wiring.channels.clear();
+            if rig_tx.try_send(rig.clone()).is_err() {
+                eprintln!("rig change not passed to the port watcher");
+            }
+        }
         if let Some(w) = latest(&wiring_rx) {
-            needs_refresh |= io.apply(w, &routing, &in_tx);
+            app.ports = w.available.clone();
+            needs_refresh |= io.apply(w, &rig, &in_tx);
         }
         // Built per pass so `io` can be reconnected between passes.
         let Io { outputs, feedback, .. } = &mut io;

@@ -8,7 +8,7 @@ use seq_engine::ui::App;
 use std::time::Instant;
 
 fn main() {
-    let seq = Sequencer::new(120_000, vec!["a".into()]);
+    let seq = Sequencer::new(120_000);
     let mut a = App::new(State::new("a"), seq, Library::load(&std::env::temp_dir().join("seq-cost")));
     for code in [keys::F1, keys::F1 + 7, keys::CIRCUMFLEX] {
         a.key(KeyEvent { code, kind: KeyKind::Press }, 0, &mut |_, _| {});

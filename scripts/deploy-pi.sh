@@ -43,13 +43,23 @@ scp -q "$BIN" routing.json "$ROOT/profiles/"*.json \
   mv rtpmidid.ini ../
   for p in *.json; do mv \"\$p\" ../profiles/; done
   sync
-  # Units sit on the root filesystem: only touched when they changed.
+  # Units sit on the root filesystem: only touched when they changed. Under overlayroot the
+  # running system sees /etc through a RAM overlay; the card's root is the read-only lower
+  # layer at /media/root-ro. A changed unit goes into both, the lower one remounted
+  # writable just for the copy.
   changed=0
   for u in rtpmidid seq-engine; do
     if ! cmp -s \$u.service /etc/systemd/system/\$u.service; then
       if [ \"\$(findmnt -no FSTYPE /)\" = overlay ]; then
-        echo \"\$u.service changed but the root filesystem is read-only; unit not updated\" >&2
-        exit 1
+        sudo mount -o remount,rw /media/root-ro
+        sudo install -m644 \$u.service /media/root-ro/etc/systemd/system/\$u.service
+        sync
+        # The read-only remount can report busy for a moment after the write.
+        for i in 1 2 3 4 5; do sudo mount -o remount,ro /media/root-ro && break; sleep 1; done
+        if ! findmnt -no OPTIONS /media/root-ro | grep -q '^ro'; then
+          echo \"card root left writable: run sudo mount -o remount,ro /media/root-ro\" >&2
+          exit 1
+        fi
       fi
       sudo install -m644 \$u.service /etc/systemd/system/\$u.service
       changed=1

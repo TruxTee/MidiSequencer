@@ -7,11 +7,17 @@ use std::fmt;
 
 pub const STEPS: usize = 32;
 pub const SLOTS: usize = 64;
-pub const MAX_LOOPS: usize = 16;
+pub const MAX_LOOPS: usize = 32;
 pub const MAX_CC_LANES: usize = 8;
 pub const NAME_MAX: usize = 9;
 pub const TICKS_PER_STEP: u64 = 6;
 pub const MAX_GATE_TICKS: i16 = 192;
+pub const MAX_HITS: i16 = 8;
+/// One per target lane: four note lanes plus the CC lanes.
+pub const MAX_MODS: usize = 4 + MAX_CC_LANES;
+pub const MAX_EVENTS: usize = 8;
+pub const SWING_MIN: u8 = 50;
+pub const SWING_MAX: u8 = 75;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cell {
@@ -179,10 +185,264 @@ pub fn parse_note(s: &str) -> Option<i32> {
     (0..=127).contains(&n).then_some(n)
 }
 
+/// A named destination: loops send to it by name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instrument {
+    pub name: String,
+    /// Matched as a case-insensitive substring of the port name.
+    pub port: String,
+    /// 1..=16.
+    pub channel: u8,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CcLane {
     pub cc: u8,
     pub lane: Lane,
+}
+
+/// A lane a modulator can move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Target {
+    Pitch,
+    Velocity,
+    Length,
+    Drum,
+    Cc(u8),
+}
+
+impl Target {
+    pub fn label(self) -> String {
+        match self {
+            Target::Pitch => "pitch".into(),
+            Target::Velocity => "vel".into(),
+            Target::Length => "len".into(),
+            Target::Drum => "drum".into(),
+            Target::Cc(cc) => format!("cc{cc}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shape {
+    Sine,
+    Triangle,
+    SawUp,
+    SawDown,
+    Square,
+    /// Random sample & hold: one seeded random value per cycle.
+    Random,
+}
+
+impl Shape {
+    pub const ALL: [Shape; 6] = [Shape::Sine, Shape::Triangle, Shape::SawUp, Shape::SawDown, Shape::Square, Shape::Random];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Shape::Sine => "sine",
+            Shape::Triangle => "tri",
+            Shape::SawUp => "saw up",
+            Shape::SawDown => "saw dn",
+            Shape::Square => "square",
+            Shape::Random => "rnd s&h",
+        }
+    }
+
+    /// Output -1..1 at a phase 0..1 of the cycle; `held` is the cycle's random value.
+    pub fn at(self, phase: f32, held: f32) -> f32 {
+        match self {
+            Shape::Sine => (phase * std::f32::consts::TAU).sin(),
+            Shape::Triangle => 1.0 - 4.0 * ((phase + 0.25).fract() - 0.5).abs(),
+            Shape::SawUp => 2.0 * phase - 1.0,
+            Shape::SawDown => 1.0 - 2.0 * phase,
+            Shape::Square => if phase < 0.5 { 1.0 } else { -1.0 },
+            Shape::Random => held,
+        }
+    }
+}
+
+/// Cycle length in beats (tempo-synced) or frequency in Hz (free), both in hundredths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rate {
+    Beats(u16),
+    Hz(u16),
+}
+
+impl Rate {
+    pub fn label(self) -> String {
+        match self {
+            Rate::Beats(h) => format!("{}b", h as f32 / 100.0),
+            Rate::Hz(h) => format!("{}hz", h as f32 / 100.0),
+        }
+    }
+
+    /// "4" or "0.25" = beats per cycle, "2hz" = Hz.
+    pub fn parse(s: &str) -> Option<Rate> {
+        let s = s.trim().to_lowercase().replace(',', ".");
+        let (num, hz) = match s.strip_suffix("hz") {
+            Some(n) => (n.trim().to_string(), true),
+            None => (s.trim_end_matches('b').trim().to_string(), false),
+        };
+        let v: f32 = num.parse().ok()?;
+        let h = (v * 100.0).round();
+        if !(1.0..=u16::MAX as f32).contains(&h) {
+            return None;
+        }
+        Some(if hz { Rate::Hz(h as u16) } else { Rate::Beats(h as u16) })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Retrigger {
+    Off,
+    /// Restarts on every step that plays a note.
+    Step,
+    /// Restarts at the loop's first step.
+    Loop,
+}
+
+impl Retrigger {
+    pub const ALL: [Retrigger; 3] = [Retrigger::Off, Retrigger::Step, Retrigger::Loop];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Retrigger::Off => "off",
+            Retrigger::Step => "step",
+            Retrigger::Loop => "loop",
+        }
+    }
+}
+
+/// An LFO-style modulator on one lane. Played value = the step's value + the modulator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mod {
+    pub target: Target,
+    pub shape: Shape,
+    pub rate: Rate,
+    /// Percent of the target's span, -100..100.
+    pub depth: i16,
+    /// Percent of the target's span, -100..100.
+    pub offset: i16,
+    pub retrigger: Retrigger,
+    /// Random sample & hold repeats the same values every pass until the seed changes.
+    pub seed: u32,
+}
+
+impl Mod {
+    pub fn new(target: Target) -> Self {
+        Mod { target, shape: Shape::Sine, rate: Rate::Beats(400), depth: 50, offset: 0, retrigger: Retrigger::Off, seed: 1 }
+    }
+
+    /// Output in fractions of the target's span.
+    pub fn amount(&self, shape_value: f32) -> f32 {
+        (self.offset as f32 + self.depth as f32 * shape_value) / 100.0
+    }
+}
+
+/// Internal events placed on the system event lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SysEvent {
+    /// New random values for the named lane's modulator.
+    Reseed(Target),
+}
+
+impl SysEvent {
+    pub fn label(self) -> String {
+        match self {
+            SysEvent::Reseed(t) => format!("rs {}", t.label()),
+        }
+    }
+}
+
+/// Velocity shape across a ratchet's hits. A fixed set; new ramps are added here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VelRamp {
+    None,
+    Up,
+    Down,
+    Random,
+}
+
+impl VelRamp {
+    pub const ALL: [VelRamp; 4] = [VelRamp::None, VelRamp::Up, VelRamp::Down, VelRamp::Random];
+
+    pub fn from_index(i: i16) -> VelRamp {
+        VelRamp::ALL[(i.max(0) as usize).min(VelRamp::ALL.len() - 1)]
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            VelRamp::None => "none",
+            VelRamp::Up => "up",
+            VelRamp::Down => "down",
+            VelRamp::Random => "rnd",
+        }
+    }
+
+    /// Percent of the step's velocity for hit `k` of `hits`; `noise` is any random number.
+    pub fn percent(self, k: usize, hits: usize, noise: u32) -> i32 {
+        const LOW: i32 = 40;
+        let last = (hits.max(2) - 1) as i32;
+        match self {
+            VelRamp::None => 100,
+            VelRamp::Up => LOW + (100 - LOW) * k as i32 / last,
+            VelRamp::Down => 100 - (100 - LOW) * k as i32 / last,
+            VelRamp::Random => LOW + (noise % (101 - LOW) as u32) as i32,
+        }
+    }
+}
+
+/// Pitch movement across a ratchet's hits: one scale degree per hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PitchRamp {
+    None,
+    Up,
+    Down,
+}
+
+impl PitchRamp {
+    pub const ALL: [PitchRamp; 3] = [PitchRamp::None, PitchRamp::Up, PitchRamp::Down];
+
+    pub fn from_index(i: i16) -> PitchRamp {
+        PitchRamp::ALL[(i.max(0) as usize).min(PitchRamp::ALL.len() - 1)]
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PitchRamp::None => "none",
+            PitchRamp::Up => "up",
+            PitchRamp::Down => "down",
+        }
+    }
+
+    pub fn degrees(self, k: usize) -> i16 {
+        match self {
+            PitchRamp::None => 0,
+            PitchRamp::Up => k as i16,
+            PitchRamp::Down => -(k as i16),
+        }
+    }
+}
+
+/// Small deterministic random numbers: same input, same output.
+pub fn hash32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^ (x >> 16)
+}
+
+fn lane_one() -> Lane {
+    Lane::new(1)
+}
+
+fn lane_zero() -> Lane {
+    Lane::new(0)
+}
+
+fn straight() -> u8 {
+    SWING_MIN
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +460,30 @@ pub struct Loop {
     /// A fixed note that replaces the pitch; -1 = none.
     pub drum: Lane,
     pub ccs: Vec<CcLane>,
+    /// Ratchet hits per step, 1..MAX_HITS.
+    #[serde(default = "lane_one")]
+    pub ratchet: Lane,
+    /// Index into `VelRamp::ALL`.
+    #[serde(default = "lane_zero")]
+    pub ratchet_vel: Lane,
+    /// Index into `PitchRamp::ALL`.
+    #[serde(default = "lane_zero")]
+    pub ratchet_pitch: Lane,
+    /// Overrides the pattern's swing; None follows the pattern.
+    #[serde(default)]
+    pub swing: Option<u8>,
+    /// At most one per target lane.
+    #[serde(default)]
+    pub mods: Vec<Mod>,
+    /// System event lane: internal events per step.
+    #[serde(default)]
+    pub events: Vec<Vec<SysEvent>>,
+    /// Index into the pattern's groups; None for a loop of its own.
+    #[serde(default)]
+    pub group: Option<u8>,
+    /// Voices of one group with the same number cut each other off.
+    #[serde(default)]
+    pub choke: Option<u8>,
 }
 
 impl Loop {
@@ -215,7 +499,30 @@ impl Loop {
             gate: Lane::new(3),
             drum: Lane::new(-1),
             ccs: Vec::new(),
+            ratchet: lane_one(),
+            ratchet_vel: lane_zero(),
+            ratchet_pitch: lane_zero(),
+            swing: None,
+            mods: Vec::new(),
+            events: vec![Vec::new(); STEPS],
+            group: None,
+            choke: None,
         }
+    }
+
+    /// Lanes a modulator can target: the note lanes, then each CC lane.
+    pub fn targets(&self) -> Vec<Target> {
+        let mut t = vec![Target::Pitch, Target::Velocity, Target::Length, Target::Drum];
+        t.extend(self.ccs.iter().map(|c| Target::Cc(c.cc)));
+        t
+    }
+
+    pub fn mod_index(&self, t: Target) -> Option<usize> {
+        self.mods.iter().position(|m| m.target == t)
+    }
+
+    pub fn events_at(&self, step: usize) -> &[SysEvent] {
+        self.events.get(step).map_or(&[], Vec::as_slice)
     }
 
     pub fn cc_lane(&self, cc: u8) -> Option<&Lane> {
@@ -243,7 +550,32 @@ impl Loop {
         for c in &mut self.ccs {
             c.lane.normalise();
         }
+        for l in [&mut self.ratchet, &mut self.ratchet_vel, &mut self.ratchet_pitch] {
+            l.normalise();
+        }
+        self.swing = self.swing.map(|s| s.clamp(SWING_MIN, SWING_MAX));
+        self.mods.truncate(MAX_MODS);
+        self.events.resize(STEPS, Vec::new());
+        for e in &mut self.events {
+            e.truncate(MAX_EVENTS);
+        }
     }
+}
+
+/// Loops shown and edited together (e.g. the voices of a drum kit). Its voices are ordinary
+/// loops that name the group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    pub name: String,
+}
+
+/// One row of a pattern's loop list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopRow {
+    Loop(usize),
+    Group(usize),
+    /// A loop inside a group.
+    Voice(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,11 +586,45 @@ pub struct Pattern {
     /// The scale the pattern was programmed in; its degrees mean notes of this scale.
     pub home: Scale,
     pub loops: Vec<Loop>,
+    /// Percent of a step pair the first step takes: 50 straight .. 75.
+    #[serde(default = "straight")]
+    pub swing: u8,
+    #[serde(default)]
+    pub groups: Vec<Group>,
 }
 
 impl Pattern {
     pub fn new(name: &str, home: Scale) -> Self {
-        Pattern { name: name.into(), length: 16, home, loops: Vec::new() }
+        Pattern { name: name.into(), length: 16, home, loops: Vec::new(), swing: SWING_MIN, groups: Vec::new() }
+    }
+
+    /// Loops of their own first, then each group followed by its voices.
+    pub fn rows(&self) -> Vec<LoopRow> {
+        let mut rows: Vec<LoopRow> = (0..self.loops.len()).filter(|i| self.loops[*i].group.is_none()).map(LoopRow::Loop).collect();
+        for g in 0..self.groups.len() {
+            rows.push(LoopRow::Group(g));
+            rows.extend(self.voices(g).map(LoopRow::Voice));
+        }
+        rows
+    }
+
+    /// Loop indices of a group's voices, in order.
+    pub fn voices(&self, g: usize) -> impl Iterator<Item = usize> + '_ {
+        (0..self.loops.len()).filter(move |i| self.loops[*i].group == Some(g as u8))
+    }
+
+    /// Removes a group with its voices; later groups move down by one.
+    pub fn remove_group(&mut self, g: usize) {
+        if g >= self.groups.len() {
+            return;
+        }
+        self.groups.remove(g);
+        self.loops.retain(|l| l.group != Some(g as u8));
+        for l in &mut self.loops {
+            if let Some(x) = l.group.filter(|x| *x as usize > g) {
+                l.group = Some(x - 1);
+            }
+        }
     }
 }
 
@@ -389,6 +755,10 @@ pub struct Project {
     /// The project's song sequence.
     pub setlist: Vec<SlotRef>,
     pub focus: Focus,
+    /// The project's rig. Empty in files from before per-project routing; the engine then
+    /// fills it from its routing file.
+    #[serde(default)]
+    pub instruments: Vec<Instrument>,
 }
 
 impl Project {
@@ -409,6 +779,7 @@ impl Project {
             songs: Book::new(),
             setlist: vec![a1],
             focus: Focus { song: a1, chain: a1, pattern: a1 },
+            instruments: Vec::new(),
         };
         p.patterns.put(a1, Some(pattern));
         p.chains.put(a1, Some(Chain { name: "chain1".into(), entries: vec![a1] }));
@@ -500,6 +871,22 @@ impl Project {
         u
     }
 
+    /// Index of the instrument a loop sends to, by name.
+    pub fn instrument_index(&self, name: &str) -> Option<usize> {
+        self.instruments.iter().position(|i| i.name == name)
+    }
+
+    /// Points every loop that sends to `old` at `new`.
+    pub fn rename_instrument(&mut self, old: &str, new: &str) {
+        for page in &mut self.patterns.pages {
+            for p in page.slots.iter_mut().flatten() {
+                for l in p.loops.iter_mut().filter(|l| l.dest == old) {
+                    l.dest = new.into();
+                }
+            }
+        }
+    }
+
     /// Pattern slots of a song in play order.
     pub fn song_playlist(&self, song: SlotRef, out: &mut Vec<SlotRef>) {
         out.clear();
@@ -520,9 +907,12 @@ impl Project {
         for page in &mut self.patterns.pages {
             for p in page.slots.iter_mut().flatten() {
                 p.length = p.length.clamp(1, STEPS as u8);
+                p.swing = p.swing.clamp(SWING_MIN, SWING_MAX);
                 p.loops.truncate(MAX_LOOPS);
+                let groups = p.groups.len();
                 for l in &mut p.loops {
                     l.normalise();
+                    l.group = l.group.filter(|g| (*g as usize) < groups);
                 }
             }
         }

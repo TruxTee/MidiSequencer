@@ -1,5 +1,6 @@
 //! MIDI byte encoding (pure) and routing of instruments to output ports.
 
+use crate::model::Instrument;
 use crate::sequencer::Event;
 use serde::Deserialize;
 
@@ -17,17 +18,9 @@ pub fn encode(e: Event, channel: u8) -> ([u8; 3], usize) {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct Instrument {
-    pub name: String,
-    /// Matched as a case-insensitive substring of the port name.
-    pub port: String,
-    pub channel: u8,
-}
-
+/// The routing file: the default rig for projects that have none yet.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Routing {
-    /// Loops name their destination; the engine looks it up here.
     pub instruments: Vec<Instrument>,
 }
 
@@ -46,11 +39,11 @@ pub struct Outputs {
 impl Outputs {
     /// Opens the resolved port of each instrument (see `ports::wiring`); instruments sharing a
     /// port share one connection. A missing port is reported and its instrument stays silent.
-    pub fn open(routing: &Routing, ports: &[Option<String>]) -> (Outputs, Vec<String>) {
+    pub fn open(instruments: &[Instrument], ports: &[Option<String>]) -> (Outputs, Vec<String>) {
         let mut warnings = Vec::new();
         let mut opened: Vec<(String, midir::MidiOutputConnection)> = Vec::new();
-        let mut tracks = vec![None; routing.instruments.len()];
-        for (t, inst) in routing.instruments.iter().enumerate() {
+        let mut tracks = vec![None; instruments.len()];
+        for (t, inst) in instruments.iter().enumerate() {
             let Some(Some(name)) = ports.get(t) else {
                 warnings.push(format!("{}: no port matching '{}'", inst.name, inst.port));
                 continue;

@@ -1,4 +1,4 @@
-use seq_engine::library::{extract, import};
+use seq_engine::library::{extract, import, Library, Template};
 use seq_engine::model::*;
 use seq_engine::sequencer::{Event, Sequencer, Source};
 use seq_engine::state::{load, save_atomic, Autosave, LoadOutcome, State};
@@ -29,6 +29,12 @@ fn insts() -> Vec<String> {
     vec!["a".into(), "b".into()]
 }
 
+/// Instruments "a" (channel 1) and "b" (channel 2), so loops sending to them play.
+fn routed(mut p: Project) -> Project {
+    p.instruments = insts().iter().enumerate().map(|(i, n)| Instrument { name: n.clone(), port: "x".into(), channel: i as u8 + 1 }).collect();
+    p
+}
+
 const C_MAJOR: Scale = Scale { root: 0, kind: ScaleKind::Major };
 
 /// A loop with every step on, degree 1, routed to instrument "a".
@@ -47,7 +53,7 @@ fn pattern(len: u8, loops: Vec<Loop>) -> Pattern {
 }
 
 fn project(p: Pattern) -> Project {
-    Project::with_pattern(p, C_MAJOR)
+    routed(Project::with_pattern(p, C_MAJOR))
 }
 
 fn run(seq: &mut Sequencer, pr: &Project, until_ns: u64) -> Vec<(u64, Event)> {
@@ -64,7 +70,7 @@ fn run(seq: &mut Sequencer, pr: &Project, until_ns: u64) -> Vec<(u64, Event)> {
 }
 
 fn started(pr: &Project, bpm_milli: u32) -> Sequencer {
-    let mut s = Sequencer::new(bpm_milli, insts());
+    let mut s = Sequencer::new(bpm_milli);
     s.set_source(Source::Song(SlotRef::FIRST), pr, 0, &mut |_, _| {});
     s.play(0, &mut |_, _| {});
     s
@@ -142,10 +148,10 @@ fn degrees_snap_from_the_home_scale_to_the_playing_scale() {
     }
     let mut p = pattern(5, vec![l]);
     p.home = d_minor;
-    let pr = Project::with_pattern(p.clone(), d_minor);
+    let pr = routed(Project::with_pattern(p.clone(), d_minor));
     let mut s = started(&pr, 120_000);
     assert_eq!(notes(&run(&mut s, &pr, 2000 * MS)), vec![62, 65, 69, 70, 72]); // D F A Bb C
-    let pr = Project::with_pattern(p, d_pent);
+    let pr = routed(Project::with_pattern(p, d_pent));
     let mut s = started(&pr, 120_000);
     assert_eq!(notes(&run(&mut s, &pr, 2000 * MS)), vec![62, 65, 69, 69, 72]); // D F A A C
 }
@@ -254,7 +260,7 @@ fn unknown_destination_is_silent() {
 #[test]
 fn no_drift_after_one_hour_on_a_repeating_pattern() {
     let pr = project(pattern(16, vec![busy_loop(16)]));
-    let mut s = Sequencer::new(120_000, insts());
+    let mut s = Sequencer::new(120_000);
     s.set_source(Source::Pattern(SlotRef::FIRST), &pr, 0, &mut |_, _| {});
     s.play(0, &mut |_, _| {});
     let ev = run(&mut s, &pr, 3600 * 1000 * MS);
@@ -263,7 +269,7 @@ fn no_drift_after_one_hour_on_a_repeating_pattern() {
 
 #[test]
 fn tempo_is_clamped_so_zero_cannot_divide() {
-    let mut s = Sequencer::new(0, insts());
+    let mut s = Sequencer::new(0);
     assert_eq!(s.bpm_milli(), 20_000);
     s.set_tempo(1_000_000);
     assert_eq!(s.bpm_milli(), 300_000);
@@ -272,12 +278,16 @@ fn tempo_is_clamped_so_zero_cannot_divide() {
 #[test]
 fn one_advance_call_is_bounded() {
     let pr = project(pattern(32, vec![busy_loop(32)]));
-    let mut s = Sequencer::new(300_000, insts());
+    let mut s = Sequencer::new(300_000);
     s.set_source(Source::Pattern(SlotRef::FIRST), &pr, 0, &mut |_, _| {});
     s.play(0, &mut |_, _| {});
+    // Clock ticks and queued notes share one budget of 1024 items per call.
     let mut clocks = 0;
     s.advance(u64::MAX / 2, &pr, &mut |_, e| clocks += (e == Event::Clock) as u32);
-    assert_eq!(clocks, 1024);
+    assert!((500..1024).contains(&clocks), "{clocks}");
+    let mut more = 0;
+    s.advance(u64::MAX / 2, &pr, &mut |_, e| more += (e == Event::Clock) as u32);
+    assert!(more > 500, "the next call carries on: {more}");
 }
 
 #[test]
@@ -423,8 +433,10 @@ fn milestone_one_state_is_converted_and_sounds_the_same() {
     let (st, outcome) = load(&path, &insts());
     assert_eq!(outcome, LoadOutcome::Converted(path.with_extension("m1.json")));
     assert_eq!(st.project.tempo_milli, 131_000);
-    let mut s = started(&st.project, 120_000);
-    let ev = run(&mut s, &st.project, 300 * MS);
+    assert!(st.project.instruments.is_empty(), "the engine fills the rig from its routing file");
+    let pr = routed(st.project);
+    let mut s = started(&pr, 120_000);
+    let ev = run(&mut s, &pr, 300 * MS);
     let got: Vec<(u8, u8)> = ev
         .iter()
         .filter_map(|(_, e)| match e {
@@ -464,4 +476,253 @@ fn midi_bytes_follow_the_spec() {
     assert_eq!(encode(Event::Start, 5).0[0], 0xFA);
     assert_eq!(encode(Event::Continue, 5).0[0], 0xFB);
     assert_eq!(encode(Event::Stop, 5).0[0], 0xFC);
+}
+
+fn ons_with_velocity(ev: &[(u64, Event)], want: u8) -> Vec<(u64, u8, u8)> {
+    ev.iter()
+        .filter_map(|&(t, e)| match e {
+            Event::NoteOn { inst, note, velocity } if inst == want => Some((t, note, velocity)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn ratchet_splits_a_step_into_even_hits_with_velocity_and_pitch_ramps() {
+    let mut l = busy_loop(16);
+    l.ratchet.set(0, Cell::Lock(4));
+    l.ratchet_vel.set(0, Cell::Lock(1)); // up
+    l.ratchet_pitch.set(0, Cell::Lock(1)); // up one degree per hit
+    let pr = project(pattern(16, vec![l]));
+    let mut s = started(&pr, 120_000);
+    let ev = run(&mut s, &pr, 130 * MS);
+    assert_eq!(
+        ons_with_velocity(&ev, 0),
+        vec![(0, 60, 40), (31_250_000, 62, 60), (62_500_000, 64, 80), (93_750_000, 65, 100), (125 * MS, 60, 100)]
+    );
+    // Each hit ends before the next starts (gate 62.5 ms is cut to the 31.25 ms spacing).
+    let kinds: Vec<&str> = ev
+        .iter()
+        .filter_map(|(_, e)| match e {
+            Event::NoteOn { .. } => Some("on"),
+            Event::NoteOff { .. } => Some("off"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, ["on", "off", "on", "off", "on", "off", "on", "off", "on"]);
+}
+
+#[test]
+fn swing_delays_every_second_step_and_a_loop_can_override_it() {
+    let mut straight = busy_loop(16);
+    straight.dest = "b".into();
+    straight.swing = Some(50);
+    let mut p = pattern(16, vec![busy_loop(16), straight]);
+    p.swing = 75;
+    let pr = project(p);
+    let mut s = started(&pr, 120_000);
+    let ev = run(&mut s, &pr, 450 * MS);
+    let times = |inst| ons_with_velocity(&ev, inst).iter().map(|x| x.0 / 100_000).collect::<Vec<_>>();
+    assert_eq!(times(0), [0, 1875, 2500, 4375]); // 0, 187.5, 250, 437.5 ms
+    assert_eq!(times(1), [0, 1250, 2500, 3750]);
+}
+
+#[test]
+fn sine_modulator_moves_velocity_in_time_with_the_beat() {
+    let mut l = busy_loop(16);
+    l.velocity.default = 64;
+    let mut m = Mod::new(Target::Velocity);
+    m.rate = Rate::Beats(400); // one cycle per 16 steps
+    m.depth = 25;
+    m.retrigger = Retrigger::Loop;
+    l.mods.push(m);
+    let pr = project(pattern(16, vec![l]));
+    let mut s = started(&pr, 120_000);
+    let ev = run(&mut s, &pr, 2000 * MS - 1);
+    let v: Vec<u8> = ons_with_velocity(&ev, 0).iter().map(|x| x.2).collect();
+    // 64 + 0.25 * 127 * sin(2 pi k / 16): k 0 -> 64, k 2 -> 86, k 4 -> 96, k 12 -> 32.
+    assert_eq!((v[0], v[2], v[4], v[8], v[12]), (64, 86, 96, 64, 32));
+}
+
+#[test]
+fn pitch_modulation_moves_scale_degrees() {
+    let mut l = busy_loop(16);
+    let mut m = Mod::new(Target::Pitch);
+    m.depth = 0;
+    m.offset = 15; // 0.15 of 7 degrees rounds to one degree
+    l.mods.push(m);
+    let pr = project(pattern(16, vec![l]));
+    let mut s = started(&pr, 120_000);
+    assert_eq!(notes(&run(&mut s, &pr, 10 * MS)), [62]);
+}
+
+fn random_velocities(reseed_each_pass: bool) -> Vec<u8> {
+    let mut l = busy_loop(4);
+    l.velocity.default = 64;
+    let mut m = Mod::new(Target::Velocity);
+    m.shape = Shape::Random;
+    m.depth = 50;
+    m.retrigger = Retrigger::Step;
+    m.seed = 1234;
+    l.mods.push(m);
+    if reseed_each_pass {
+        l.events[0].push(SysEvent::Reseed(Target::Velocity));
+    }
+    let pr = project(pattern(8, vec![l]));
+    let mut s = started(&pr, 120_000);
+    ons_with_velocity(&run(&mut s, &pr, 1000 * MS - 1), 0).iter().map(|x| x.2).collect()
+}
+
+#[test]
+fn random_sample_and_hold_repeats_each_pass_until_reseeded() {
+    let v = random_velocities(false);
+    assert_eq!(v.len(), 8);
+    assert_eq!(v[..4], v[4..], "same seed, same values every pass");
+    assert!(v[..4].iter().any(|x| *x != v[0]), "values vary within a pass: {v:?}");
+    let r = random_velocities(true);
+    assert_ne!(r[..4], r[4..], "a reseed event on step 1 gives new values every pass");
+}
+
+#[test]
+fn modulated_cc_streams_between_steps_at_clock_rate() {
+    let mut l = busy_loop(16);
+    l.cc_lane_mut(74).unwrap().default = 64;
+    let mut m = Mod::new(Target::Cc(74));
+    m.rate = Rate::Beats(100);
+    m.depth = 50;
+    l.mods.push(m);
+    let pr = project(pattern(16, vec![l]));
+    let mut s = started(&pr, 120_000);
+    let ccs: Vec<(u64, u8)> = run(&mut s, &pr, 45 * MS)
+        .iter()
+        .filter_map(|&(t, e)| match e {
+            Event::Cc { value, .. } => Some((t, value)),
+            _ => None,
+        })
+        .collect();
+    // 64 + 0.5 * 127 * sin(2 pi t / 24 ticks): tick 1 -> 80, tick 2 -> 96.
+    assert_eq!(ccs, [(0, 64), (20_833_333, 80), (41_666_666, 96)]);
+}
+
+#[test]
+fn state_files_from_before_milestone_3_still_load() {
+    let dir = TempDir::new();
+    let path = dir.path().join("state.json");
+    let mut v = serde_json::to_value(State::new("a")).unwrap();
+    let lp = &mut v["project"]["patterns"]["pages"][0]["slots"][0];
+    lp.as_object_mut().unwrap().remove("swing");
+    for k in ["ratchet", "ratchet_vel", "ratchet_pitch", "swing", "mods", "events"] {
+        lp["loops"][0].as_object_mut().unwrap().remove(k);
+    }
+    v["presets"] = serde_json::json!({
+        "pitch": [1, 3, 5, 2], "velocity": [100], "length": [3], "drum": [36], "cc": [[74, 0]],
+        "selected": [0, 3, 0, 0, 0, 0], "octave": 1, "cc_mode": "Lock"
+    });
+    std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+    let (st, outcome) = load(&path, &insts());
+    assert_eq!(outcome, LoadOutcome::Loaded);
+    let p = st.project.patterns.get(SlotRef::FIRST).unwrap();
+    assert_eq!(p.swing, 50);
+    assert_eq!((p.loops[0].ratchet.value(3), p.loops[0].events.len()), (1, STEPS));
+    assert_eq!(st.presets.pitch, [1, 3, 5, 2]);
+    assert_eq!((st.presets.selected.len(), st.presets.selected[1]), (8, 3));
+    assert_eq!(st.presets.ratchet, [1, 2, 3, 4, 6, 8]);
+}
+
+fn kit(choke_closed: Option<u8>, choke_open: Option<u8>) -> Project {
+    let mut open = Loop::new("open", "a");
+    open.on.set(0, Cell::Lock(1));
+    open.drum.default = 46;
+    open.gate.default = 24; // four steps
+    open.group = Some(0);
+    open.choke = choke_open;
+    let mut closed = Loop::new("closed", "a");
+    closed.on.set(1, Cell::Lock(1));
+    closed.drum.default = 42;
+    closed.group = Some(0);
+    closed.choke = choke_closed;
+    let mut p = pattern(16, vec![open, closed]);
+    p.groups.push(Group { name: "kit".into() });
+    project(p)
+}
+
+fn note_offs(ev: &[(u64, Event)]) -> Vec<(u64, u8)> {
+    ev.iter()
+        .filter_map(|&(t, e)| match e {
+            Event::NoteOff { note, .. } => Some((t, note)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_voice_cuts_the_voices_of_its_choke_group() {
+    let pr = kit(Some(1), Some(1));
+    let mut s = started(&pr, 120_000);
+    let ev = run(&mut s, &pr, 600 * MS);
+    // The closed hat at 125 ms ends the open hat, right before its own note.
+    assert_eq!(note_offs(&ev)[0], (125 * MS, 46));
+    let i_off = ev.iter().position(|(_, e)| matches!(e, Event::NoteOff { note: 46, .. })).unwrap();
+    let i_on = ev.iter().position(|(_, e)| matches!(e, Event::NoteOn { note: 42, .. })).unwrap();
+    assert!(i_off < i_on);
+
+    // Different numbers: the open hat rings for its full four steps.
+    let pr = kit(Some(1), Some(2));
+    let mut s = started(&pr, 120_000);
+    let offs = note_offs(&run(&mut s, &pr, 600 * MS));
+    assert!(offs.contains(&(500 * MS, 46)), "{offs:?}");
+}
+
+#[test]
+fn loops_send_to_instruments_by_name_and_follow_a_rename() {
+    let mut l = busy_loop(16);
+    l.dest = "b".into();
+    let mut pr = project(pattern(16, vec![l]));
+    let inst_of = |pr: &Project| {
+        let mut s = started(pr, 120_000);
+        run(&mut s, pr, 10 * MS).iter().find_map(|(_, e)| match e {
+            Event::NoteOn { inst, .. } => Some(*inst),
+            _ => None,
+        })
+    };
+    assert_eq!(inst_of(&pr), Some(1));
+    pr.rename_instrument("b", "bass");
+    pr.instruments[1].name = "bass".into();
+    assert_eq!(pr.patterns.get(SlotRef::FIRST).unwrap().loops[0].dest, "bass");
+    assert_eq!(inst_of(&pr), Some(1));
+    pr.instruments.remove(1);
+    assert_eq!(inst_of(&pr), None, "an instrument that is gone leaves its loops silent");
+}
+
+#[test]
+fn group_rows_and_removing_a_group_with_its_voices() {
+    let mut p = pattern(16, vec![Loop::new("bass", "a"), Loop::new("k", "a"), Loop::new("lead", "a"), Loop::new("h", "a")]);
+    p.groups = vec![Group { name: "g0".into() }, Group { name: "kit".into() }];
+    p.loops[1].group = Some(1);
+    p.loops[3].group = Some(1);
+    assert_eq!(
+        p.rows(),
+        [LoopRow::Loop(0), LoopRow::Loop(2), LoopRow::Group(0), LoopRow::Group(1), LoopRow::Voice(1), LoopRow::Voice(3)]
+    );
+    p.remove_group(0);
+    assert_eq!(p.groups.len(), 1);
+    assert_eq!(p.loops[1].group, Some(0), "later groups move down");
+    p.remove_group(0);
+    let names: Vec<&str> = p.loops.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["bass", "lead"]);
+}
+
+#[test]
+fn a_rig_from_the_library_replaces_the_instruments() {
+    let dir = TempDir::new();
+    let mut lib = Library::load(dir.path());
+    let rig = vec![Instrument { name: "drums".into(), port: "Laptop".into(), channel: 10 }];
+    let (path, data) = lib.store(Template::Rig { name: "live".into(), instruments: rig.clone() });
+    std::fs::write(&path, data).unwrap();
+    let lib = Library::load(dir.path());
+    assert_eq!(lib.rigs().len(), 1);
+    assert!(lib.rows(Kind::Pattern).is_empty(), "rigs are not listed with patterns");
+    let mut pr = project(pattern(16, vec![busy_loop(16)]));
+    import(&mut pr, lib.items[lib.rigs()[0].0].clone(), SlotRef::FIRST);
+    assert_eq!(pr.instruments, rig);
 }

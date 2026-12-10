@@ -2,7 +2,7 @@
 //! the pages its patterns sit on, a song template the pages of its chains and their patterns.
 //! Opening one adds those pages to the project's books, so slots keep their positions.
 
-use crate::model::{Book, Chain, Kind, Page, Pattern, Project, SlotRef, Song};
+use crate::model::{Book, Chain, Instrument, Kind, Page, Pattern, Project, SlotRef, Song};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -11,15 +11,23 @@ pub enum Template {
     Pattern(Pattern),
     Chain { chain: Chain, patterns: Vec<Page<Pattern>> },
     Song { song: Song, chains: Vec<Page<Chain>>, patterns: Vec<Page<Pattern>> },
+    /// A project's whole instrument list.
+    Rig { name: String, instruments: Vec<Instrument> },
 }
 
 impl Template {
-    pub fn kind(&self) -> Kind {
+    /// The slot kind it opens into; a rig goes to the routing screen instead.
+    pub fn kind(&self) -> Option<Kind> {
         match self {
-            Template::Pattern(_) => Kind::Pattern,
-            Template::Chain { .. } => Kind::Chain,
-            Template::Song { .. } => Kind::Song,
+            Template::Pattern(_) => Some(Kind::Pattern),
+            Template::Chain { .. } => Some(Kind::Chain),
+            Template::Song { .. } => Some(Kind::Song),
+            Template::Rig { .. } => None,
         }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.kind().map_or("rig", Kind::name)
     }
 
     pub fn name(&self) -> &str {
@@ -27,6 +35,7 @@ impl Template {
             Template::Pattern(p) => &p.name,
             Template::Chain { chain, .. } => &chain.name,
             Template::Song { song, .. } => &song.name,
+            Template::Rig { name, .. } => name,
         }
     }
 }
@@ -100,9 +109,11 @@ fn append_pages<T>(book: &mut Book<T>, pages: Vec<Page<T>>) -> u16 {
     base
 }
 
-/// Puts a template into slot `r` of its kind's book. Children arrive as new pages.
+/// Puts a template into slot `r` of its kind's book. Children arrive as new pages. A rig
+/// replaces the project's instrument list.
 pub fn import(project: &mut Project, t: Template, r: SlotRef) {
     match t {
+        Template::Rig { instruments, .. } => project.instruments = instruments,
         Template::Pattern(p) => project.patterns.put(r, Some(p)),
         Template::Chain { mut chain, patterns } => {
             let base = append_pages(&mut project.patterns, patterns);
@@ -154,7 +165,7 @@ pub struct Library {
 
 fn file_name(t: &Template) -> String {
     let safe: String = t.name().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    format!("{}-{}.json", t.kind().name(), safe)
+    format!("{}-{}.json", t.label(), safe)
 }
 
 impl Library {
@@ -178,7 +189,7 @@ impl Library {
     pub fn store(&mut self, t: Template) -> (PathBuf, Vec<u8>) {
         let path = self.dir.join(file_name(&t));
         let data = serde_json::to_vec(&t).unwrap_or_default();
-        match self.items.iter().position(|i| i.kind() == t.kind() && i.name() == t.name()) {
+        match self.items.iter().position(|i| i.label() == t.label() && i.name() == t.name()) {
             Some(i) => self.items[i] = t,
             None => self.items.push(t),
         }
@@ -190,10 +201,11 @@ impl Library {
         let mut rows = Vec::new();
         let mine = |k: Kind| k == kind;
         for (item, t) in self.items.iter().enumerate() {
+            let Some(k) = t.kind() else { continue };
             rows.push(Row {
                 depth: 0,
-                label: format!("{} {}", t.kind().name(), t.name()),
-                pick: mine(t.kind()).then_some(Pick::Whole(item)),
+                label: format!("{} {}", t.label(), t.name()),
+                pick: mine(k).then_some(Pick::Whole(item)),
             });
             let pattern_rows = |rows: &mut Vec<Row>, pages: &Vec<Page<Pattern>>, depth: usize, refs: &[SlotRef]| {
                 for at in refs {
@@ -207,7 +219,7 @@ impl Library {
                 }
             };
             match t {
-                Template::Pattern(_) => {}
+                Template::Pattern(_) | Template::Rig { .. } => {}
                 Template::Chain { chain, patterns } => pattern_rows(&mut rows, patterns, 1, &chain.entries),
                 Template::Song { song, chains, patterns } => {
                     for at in &song.entries {
@@ -226,6 +238,11 @@ impl Library {
         rows
     }
 
+    /// Library indices and names of the stored rigs.
+    pub fn rigs(&self) -> Vec<(usize, &str)> {
+        self.items.iter().enumerate().filter(|(_, t)| matches!(t, Template::Rig { .. })).map(|(i, t)| (i, t.name())).collect()
+    }
+
     /// The template a row stands for; nested picks become templates of their own.
     pub fn resolve(&self, pick: Pick) -> Option<Template> {
         match pick {
@@ -233,7 +250,7 @@ impl Library {
             Pick::Pattern { item, at } => {
                 let pages = match self.items.get(item)? {
                     Template::Chain { patterns, .. } | Template::Song { patterns, .. } => patterns,
-                    Template::Pattern(_) => return None,
+                    Template::Pattern(_) | Template::Rig { .. } => return None,
                 };
                 Some(Template::Pattern(pages.get(at.page as usize)?.slots.get(at.slot as usize)?.clone()?))
             }

@@ -105,6 +105,7 @@ pub fn load(path: &Path, instruments: &[String]) -> (State, LoadOutcome) {
     };
     if let Ok(mut s) = serde_json::from_slice::<State>(&data) {
         s.project.normalise();
+        s.presets.normalise();
         return (s, LoadOutcome::Loaded);
     }
     if let Ok(old) = serde_json::from_slice::<OldState>(&data) {
