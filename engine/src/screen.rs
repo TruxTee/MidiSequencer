@@ -1,8 +1,12 @@
 //! A fixed text grid in 16 colours, sent as ANSI escape codes. Only cells that changed since
 //! the last frame are sent. ASCII only, so any console font can show it.
 
-pub const W: usize = 80;
-pub const H: usize = 24;
+/// The panel: 1024 x 768 in 12 x 24 cells is 85 x 32. The first column stays blank as a
+/// margin; the UI draws on the W columns right of it.
+pub const COLS: usize = 85;
+pub const MARGIN: usize = 1;
+pub const W: usize = COLS - MARGIN;
+pub const H: usize = 32;
 
 pub const BLACK: u8 = 0;
 pub const RED: u8 = 1;
@@ -95,7 +99,7 @@ impl Screen {
                 continue;
             }
             if pos != Some(i) {
-                let _ = write!(out, "\x1b[{};{}H", i / W + 1, i % W + 1);
+                let _ = write!(out, "\x1b[{};{}H", i / W + 1, i % W + 1 + MARGIN);
             }
             if cur != Some((c.fg, c.bg)) {
                 let bold = if c.fg >= BRIGHT { "1;" } else { "" };

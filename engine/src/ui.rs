@@ -11,13 +11,17 @@ use crate::model::{
 };
 use crate::ports::{resolve, stable_name};
 use crate::presets::{self, value_label, CcMode, Dim, Param, Presets, Value};
-use crate::screen::{Screen, BLACK, BLUE, BRIGHT, CYAN, GREEN, RED, WHITE, YELLOW};
+use crate::screen::{Screen, BLACK, BLUE, BRIGHT, CYAN, GREEN, H, RED, W, WHITE, YELLOW};
 use crate::sequencer::{Event, Sequencer, Source};
 use crate::state::State;
 use std::path::PathBuf;
 
 const DRAWER_NS: u64 = 2_000_000_000;
 const ENTRY_MAX: usize = 12;
+/// The bottom three rows: message or input, selection line, F-keys.
+const MSG_ROW: usize = H - 3;
+const SEL_ROW: usize = H - 2;
+const FKEY_ROW: usize = H - 1;
 /// Octave range a pitch can reach with encoders.
 const ENC_OCTAVE_MIN: i16 = -4;
 const ENC_OCTAVE_MAX: i16 = 4;
@@ -103,6 +107,13 @@ struct Entry {
 /// The entry after `cur` in `all`, wrapping round.
 fn next_of<T: PartialEq + Copy>(all: &[T], cur: T) -> T {
     all[all.iter().position(|x| *x == cur).map_or(0, |i| (i + 1) % all.len())]
+}
+
+/// A list drawn from row `top` down to the message line: the first item shown and the row
+/// count, scrolled so `sel` stays visible.
+fn page(sel: usize, top: usize) -> (usize, usize) {
+    let rows = MSG_ROW - top;
+    (sel.saturating_sub(rows - 1), rows)
 }
 
 fn kind_index(k: Kind) -> usize {
@@ -1453,9 +1464,9 @@ impl App {
                 Purpose::Tempo => "tempo BPM".into(),
                 Purpose::Value(p) => format!("{} value", p.label()),
             };
-            sc.text(0, 21, &format!("{:<80}", format!(" {label}: {}_   (Return ok, Esc cancel)", e.text)), BLACK, YELLOW);
+            sc.text(0, MSG_ROW, &format!("{:<W$}", format!(" {label}: {}_   (Return ok, Esc cancel)", e.text)), BLACK, YELLOW);
         } else if !self.message.is_empty() {
-            sc.text(1, 21, &self.message, if self.message_err { RED | BRIGHT } else { GREEN | BRIGHT }, BLACK);
+            sc.text(1, MSG_ROW, &self.message, if self.message_err { RED | BRIGHT } else { GREEN | BRIGHT }, BLACK);
         }
         self.fkeys(sc);
     }
@@ -1491,8 +1502,8 @@ impl App {
             self.seq.pattern_step() + 1,
             self.seq.cue() + 1
         );
-        sc.text(27, 0, &format!("{t:<53}"), if self.seq.is_running() { GREEN | BRIGHT } else { WHITE }, BLACK);
-        sc.text(0, 1, &"-".repeat(80), BLACK | BRIGHT, BLACK);
+        sc.text(27, 0, &format!("{t:<w$}", w = W - 27), if self.seq.is_running() { GREEN | BRIGHT } else { WHITE }, BLACK);
+        sc.text(0, 1, &"-".repeat(W), BLACK | BRIGHT, BLACK);
     }
 
     fn fkeys(&self, sc: &mut Screen) {
@@ -1518,8 +1529,8 @@ impl App {
             // "1Patt " for F1..F9, "10-Pg " for F10..F12: number, label, one space.
             let num = (i + 1).to_string();
             let l: String = l.chars().take(5 - num.len()).collect();
-            sc.text(x, 23, &num, CYAN | BRIGHT, BLACK);
-            sc.text(x + num.len(), 23, &format!("{l:<w$}", w = 5 - num.len()), if on { BLACK } else { WHITE }, if on { CYAN } else { BLACK });
+            sc.text(x, FKEY_ROW, &num, CYAN | BRIGHT, BLACK);
+            sc.text(x + num.len(), FKEY_ROW, &format!("{l:<w$}", w = 5 - num.len()), if on { BLACK } else { WHITE }, if on { CYAN } else { BLACK });
         }
         let hint = match self.view {
             View::Home => "Esc up",
@@ -1529,7 +1540,7 @@ impl App {
             View::Rigs => "Ret open",
             _ => "Esc back",
         };
-        sc.text(72, 23, hint, BLACK | BRIGHT, BLACK);
+        sc.text(W - 10, FKEY_ROW, hint, BLACK | BRIGHT, BLACK);
     }
 
     fn draw_home(&self, sc: &mut Screen) {
@@ -1544,7 +1555,7 @@ impl App {
         sc.text(4, 9, &format!("chain   {:<6} {}", f.chain, nm(Kind::Chain, f.chain)), WHITE, BLACK);
         sc.text(4, 10, &format!("pattern {:<6} {}", f.pattern, nm(Kind::Pattern, f.pattern)), WHITE, BLACK);
         sc.text(2, 12, "Song sequence", YELLOW | BRIGHT, BLACK);
-        for (i, r) in p.setlist.iter().take(8).enumerate() {
+        for (i, r) in p.setlist.iter().take(MSG_ROW - 13).enumerate() {
             sc.text(4, 13 + i, &format!("{:>2}. {:<6} {}", i + 1, r, nm(Kind::Song, *r)), WHITE, BLACK);
         }
     }
@@ -1591,7 +1602,7 @@ impl App {
             sc.text(x, y + 1, &format!("{:<9}", name.unwrap_or(".")), fg, bg);
         }
         if let Some(c) = &self.clip {
-            sc.text(1, 20, &format!("clipboard: {} {}", c.kind().name(), c.name()), BLACK | BRIGHT, BLACK);
+            sc.text(1, MSG_ROW - 1, &format!("clipboard: {} {}", c.kind().name(), c.name()), BLACK | BRIGHT, BLACK);
         }
     }
 
@@ -1602,8 +1613,8 @@ impl App {
         if rows.is_empty() {
             sc.text(2, 4, "library is empty: F6 in a manager stores an element", BLACK | BRIGHT, BLACK);
         }
-        let first = self.list_sel.saturating_sub(15);
-        for (i, r) in rows.iter().enumerate().skip(first).take(17) {
+        let (first, shown) = page(self.list_sel, 3);
+        for (i, r) in rows.iter().enumerate().skip(first).take(shown) {
             let sel = i == self.list_sel;
             let fg = if sel { BLACK } else if r.pick.is_some() { WHITE | BRIGHT } else { BLACK | BRIGHT };
             let line = format!("{}{}", "  ".repeat(r.depth), r.label);
@@ -1638,8 +1649,8 @@ impl App {
                 l.choke.map_or(String::new(), |c| format!("  choke {c}"))
             )
         };
-        let first = self.loop_row.saturating_sub(16);
-        for (r, row) in rows.iter().enumerate().skip(first).take(17) {
+        let (first, shown) = page(self.loop_row, 4);
+        for (r, row) in rows.iter().enumerate().skip(first).take(shown) {
             let sel = r == self.loop_row;
             let line = match row {
                 LoopRow::Loop(i) => loop_line(&p.loops[*i], " "),
@@ -1647,7 +1658,7 @@ impl App {
                 LoopRow::Group(g) => format!(" [{}]  group of {} voices", p.groups[*g].name, p.voices(*g).count()),
             };
             let fg = if sel { BLACK } else if matches!(row, LoopRow::Group(_)) { YELLOW | BRIGHT } else { WHITE };
-            sc.text(1, 4 + r - first, &format!("{line:<78}"), fg, if sel { WHITE } else { BLACK });
+            sc.text(1, 4 + r - first, &format!("{line:<w$}", w = W - 2), fg, if sel { WHITE } else { BLACK });
         }
     }
 
@@ -1664,8 +1675,8 @@ impl App {
         }
         let playing_here = self.seq.is_running() && self.seq.current_pattern() == Some(self.edit);
         let sel_row = voices.iter().position(|v| *v == self.loop_sel).unwrap_or(0);
-        let first = sel_row.saturating_sub(16);
-        for (r, v) in voices.iter().enumerate().skip(first).take(17) {
+        let (first, shown) = page(sel_row, 4);
+        for (r, v) in voices.iter().enumerate().skip(first).take(shown) {
             let l = &p.loops[*v];
             let y = 4 + r - first;
             let sel = *v == self.loop_sel;
@@ -1697,12 +1708,13 @@ impl App {
         if self.project.instruments.is_empty() {
             sc.text(2, 5, "no instruments: F1 adds one, F8 opens a rig", BLACK | BRIGHT, BLACK);
         }
-        for (i, inst) in self.project.instruments.iter().enumerate().take(15) {
+        let (first, shown) = page(self.list_sel, 5);
+        for (i, inst) in self.project.instruments.iter().enumerate().skip(first).take(shown) {
             let sel = i == self.list_sel;
             let found = resolve(&self.ports, &inst.port);
             let line = format!("{:<10} {:<24} {:>3}  {}", inst.name, inst.port, inst.channel, found.map_or("missing", String::as_str));
             let fg = if sel { BLACK } else if found.is_some() { WHITE } else { RED | BRIGHT };
-            sc.text(2, 5 + i, &format!("{line:<76}"), fg, if sel { WHITE } else { BLACK });
+            sc.text(2, 5 + i - first, &format!("{line:<w$}", w = W - 4), fg, if sel { WHITE } else { BLACK });
         }
     }
 
@@ -1712,9 +1724,10 @@ impl App {
         if rigs.is_empty() {
             sc.text(2, 4, "no rigs stored: F7 on the routing screen stores one", BLACK | BRIGHT, BLACK);
         }
-        for (i, (_, name)) in rigs.iter().enumerate().take(16) {
+        let (first, shown) = page(self.list_sel, 4);
+        for (i, (_, name)) in rigs.iter().enumerate().skip(first).take(shown) {
             let sel = i == self.list_sel;
-            sc.text(2, 4 + i, &format!(" {name:<20}"), if sel { BLACK } else { WHITE }, if sel { WHITE } else { BLACK });
+            sc.text(2, 4 + i - first, &format!(" {name:<20}"), if sel { BLACK } else { WHITE }, if sel { WHITE } else { BLACK });
         }
     }
 
@@ -1733,8 +1746,8 @@ impl App {
         if entries.is_empty() {
             sc.text(2, 4, &format!("empty: F4 in the {} manager appends", kind.name()), BLACK | BRIGHT, BLACK);
         }
-        let first = self.list_sel.saturating_sub(15);
-        for (i, r) in entries.iter().enumerate().skip(first).take(16) {
+        let (first, shown) = page(self.list_sel, 4);
+        for (i, r) in entries.iter().enumerate().skip(first).take(shown) {
             let sel = i == self.list_sel;
             let name = self.project.name_of(kind, *r).unwrap_or("(missing)");
             let line = format!(" {:>2}. {:<6} {}", i + 1, r, name);
@@ -1822,11 +1835,11 @@ impl App {
                 t += &d.mark(self.presets.dim(*d));
             }
             let cur = *prm == self.param;
-            sc.text(i * 6, 22, &format!("{:<6}", t.chars().take(5).collect::<String>()), if cur { YELLOW | BRIGHT } else { WHITE }, BLACK);
+            sc.text(i * 6, SEL_ROW, &format!("{:<6}", t.chars().take(5).collect::<String>()), if cur { YELLOW | BRIGHT } else { WHITE }, BLACK);
         }
         if self.view == View::Group {
             let name = self.edited_loop().map_or("", |l| l.name.as_str());
-            sc.text(8 * 6, 22, &format!("{:<6}", name.chars().take(5).collect::<String>()), WHITE, BLACK);
+            sc.text(8 * 6, SEL_ROW, &format!("{:<6}", name.chars().take(5).collect::<String>()), WHITE, BLACK);
         }
         if now < self.drawer_until {
             if self.voice_drawer {
@@ -1840,10 +1853,10 @@ impl App {
     fn draw_voice_drawer(&self, sc: &mut Screen) {
         let Some(p) = self.edited_pattern() else { return };
         let voices = self.group_voices();
-        let shown = voices.len().min(14);
+        let shown = voices.len().min(MSG_ROW - 5);
         let sel = voices.iter().position(|v| *v == self.loop_sel).unwrap_or(0);
         let first = (sel + 1).saturating_sub(shown);
-        let (x, top) = (8 * 6, 21 - shown);
+        let (x, top) = (8 * 6, MSG_ROW - shown);
         sc.text(x, top - 1, &format!(" {:<10}", "voice"), BLACK, CYAN);
         for (row, i) in (first..first + shown).enumerate() {
             let s = i == sel;
@@ -1856,15 +1869,15 @@ impl App {
     fn draw_drawer(&self, sc: &mut Screen) {
         let prm = self.param;
         let n = self.choices(prm);
-        let x = (prm.index() * 6).min(80 - 12);
-        let shown = n.min(14);
-        let sel = self.presets.selected[prm.index()].min(n.saturating_sub(1));
-        let first = (sel + 1).saturating_sub(shown);
-        let top = 21 - shown;
+        let x = (prm.index() * 6).min(W - 12);
         let heads: Vec<String> = match prm.dims() {
             [] => vec![prm.label().to_string()],
             ds => ds.iter().map(|d| d.label(self.presets.dim(*d))).collect(),
         };
+        let shown = n.min(MSG_ROW - 4 - heads.len());
+        let sel = self.presets.selected[prm.index()].min(n.saturating_sub(1));
+        let first = (sel + 1).saturating_sub(shown);
+        let top = MSG_ROW - shown;
         for (k, h) in heads.iter().enumerate() {
             let y = top - heads.len() + k;
             if y > 3 {
@@ -1877,10 +1890,10 @@ impl App {
             sc.text(x, top + row, &format!(" {t:<10}"), if s { BLACK } else { WHITE | BRIGHT }, if s { YELLOW } else { BLUE });
         }
         if prm == Param::On {
-            sc.text(x, 20, &format!(" {:<10}", "toggle"), BLACK, YELLOW);
+            sc.text(x, MSG_ROW - 1, &format!(" {:<10}", "toggle"), BLACK, YELLOW);
         } else if n == 0 {
             let none = if prm == Param::Event { "(no mods)" } else { "(none)" };
-            sc.text(x, 20, &format!(" {none:<10}"), WHITE, BLUE);
+            sc.text(x, MSG_ROW - 1, &format!(" {none:<10}"), WHITE, BLUE);
         }
     }
 

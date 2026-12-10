@@ -3,6 +3,7 @@
 //! Usage: cargo run --example ui_probe -- host:port code[,code...] [code...]
 //! Each argument is one batch of key codes (Linux numbering); the screen prints after each.
 use seq_engine::keys::{KeyEvent, KeyKind};
+use seq_engine::screen::{COLS, H};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -19,7 +20,7 @@ impl Term {
         let mut it = s.chars().peekable();
         while let Some(c) = it.next() {
             if c != '\x1b' {
-                if self.row < 24 && self.col < 80 {
+                if self.row < H && self.col < COLS {
                     self.grid[self.row][self.col] = c;
                 }
                 self.col += 1;
@@ -43,7 +44,7 @@ impl Term {
                     self.row = p.next().unwrap_or(1) - 1;
                     self.col = p.next().unwrap_or(1) - 1;
                 }
-                'J' => self.grid = vec![vec![' '; 80]; 24],
+                'J' => self.grid = vec![vec![' '; COLS]; H],
                 _ => {}
             }
         }
@@ -55,7 +56,7 @@ fn main() {
     let target = args.next().expect("host:port");
     let mut s = TcpStream::connect(&target).expect("connect");
     s.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
-    let mut t = Term { grid: vec![vec![' '; 80]; 24], row: 0, col: 0 };
+    let mut t = Term { grid: vec![vec![' '; COLS]; H], row: 0, col: 0 };
     let drain = |s: &mut TcpStream, t: &mut Term| {
         let mut buf = [0u8; 65536];
         // Frames keep coming while the engine plays: stop after a fixed time.

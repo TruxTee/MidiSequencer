@@ -2,7 +2,7 @@
 //! Usage: cargo run --example screens
 use seq_engine::keys::{self, KeyEvent, KeyKind};
 use seq_engine::library::Library;
-use seq_engine::screen::Screen;
+use seq_engine::screen::{Screen, H};
 use seq_engine::sequencer::Sequencer;
 use seq_engine::state::State;
 use seq_engine::ui::App;
@@ -17,7 +17,7 @@ fn show(a: &App, now: u64, title: &str) {
     let mut s = Screen::default();
     a.render(now, &mut s);
     println!("==== {title}");
-    for y in 0..24 {
+    for y in 0..H {
         println!("|{}|", s.row(y));
     }
 }

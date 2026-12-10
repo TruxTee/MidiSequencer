@@ -1,7 +1,7 @@
 //! Remote viewer for the engine's text screen (Windows). Reads key presses and releases from
 //! the console by physical position and sends them to the engine; shows the screen the engine
 //! sends back. One window, one TCP connection. Ctrl+Q quits.
-//! Usage: seq-remote [host[:port]]   (default 192.168.0.147:7700; the terminal needs 80 x 24)
+//! Usage: seq-remote [host[:port]]   (default 192.168.0.147:7700; sizes the console to 85 x 32)
 
 #[cfg(windows)]
 mod win {
@@ -39,8 +39,24 @@ mod win {
         event: KeyEventRecord, // the union's other members are not read
     }
 
+    #[repr(C)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    struct SmallRect {
+        left: i16,
+        top: i16,
+        right: i16,
+        bottom: i16,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn SetConsoleScreenBufferSize(h: Handle, size: Coord) -> i32;
+        fn SetConsoleWindowInfo(h: Handle, absolute: i32, r: *const SmallRect) -> i32;
         fn GetStdHandle(n: u32) -> Handle;
         fn GetConsoleMode(h: Handle, mode: *mut u32) -> i32;
         fn SetConsoleMode(h: Handle, mode: u32) -> i32;
@@ -90,6 +106,12 @@ mod win {
             // No line editing, no echo, no Ctrl+C handling: every key reaches us raw.
             SetConsoleMode(inp, ENABLE_EXTENDED_FLAGS);
             SetConsoleMode(out, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            // The window must fit inside the buffer at every step: shrink it, set the buffer,
+            // then open the window to the full size. Windows Terminal ignores this.
+            let (w, h) = (seq_engine::screen::COLS as i16, seq_engine::screen::H as i16);
+            SetConsoleWindowInfo(out, 1, &SmallRect { left: 0, top: 0, right: 0, bottom: 0 });
+            SetConsoleScreenBufferSize(out, Coord { x: w, y: h });
+            SetConsoleWindowInfo(out, 1, &SmallRect { left: 0, top: 0, right: w - 1, bottom: h - 1 });
         }
 
         let mut reader = stream.try_clone().expect("socket clone");

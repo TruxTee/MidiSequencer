@@ -3,7 +3,7 @@ use seq_engine::keys::{self, KeyEvent, KeyKind};
 use seq_engine::library::Library;
 use seq_engine::model::{Cell, Instrument, Kind, Rate, Retrigger, Shape, SlotRef, SysEvent, Target};
 use seq_engine::presets::{CcMode, Dim, Param};
-use seq_engine::screen::{Screen, BLACK, GREEN};
+use seq_engine::screen::{Screen, BLACK, GREEN, H};
 use seq_engine::sequencer::{Event, Sequencer, Source};
 use seq_engine::state::State;
 use seq_engine::ui::{App, View};
@@ -61,7 +61,7 @@ fn screen_cell(a: &App, x: usize, y: usize) -> seq_engine::screen::Cell {
 fn screen(a: &App) -> Vec<String> {
     let mut s = Screen::default();
     a.render(0, &mut s);
-    (0..24).map(|y| s.row(y)).collect()
+    (0..H).map(|y| s.row(y)).collect()
 }
 
 /// Home -> pattern manager -> edit a1 -> loop list -> step mode on loop1.
@@ -136,7 +136,7 @@ fn pitch_entry_refuses_degrees_outside_the_home_scale() {
     typ(&mut a, "8"); // C major has 7 degrees
     tap(&mut a, keys::ENTER);
     assert_eq!(a.presets.pitch, before);
-    assert!(screen(&a)[21].contains("degrees 1..7"));
+    assert!(screen(&a)[H - 3].contains("degrees 1..7"));
 }
 
 #[test]
@@ -282,17 +282,17 @@ fn step_screen_shows_grid_selection_line_and_fkeys() {
     tap(&mut a, 2); // step 1 on
     let mut sc = Screen::default();
     a.render(0, &mut sc);
-    let s: Vec<String> = (0..24).map(|y| sc.row(y)).collect();
+    let s: Vec<String> = (0..H).map(|y| sc.row(y)).collect();
     assert!(s[0].contains("STEP EDITOR"));
     // Step 1 on: a solid bar of 9 cells on its value row, plain ASCII spaces; step 2 off: ".".
     assert!((0..9).all(|x| sc.cell(x, 5).ch == ' ' && sc.cell(x, 5).bg == GREEN), "{:?}", s[5]);
     assert_eq!(sc.cell(9, 5).bg, BLACK);
     assert_eq!(sc.cell(10, 5).ch, '.');
-    assert!(s[22].starts_with("tggl  1"), "{:?}", s[22]);
+    assert!(s[H - 2].starts_with("tggl  1"), "{:?}", s[H - 2]);
     tap(&mut a, 2); // the same key again: off
     assert_eq!(loop1(&a).on.cell(0), Cell::Lock(0));
     assert_eq!(screen_cell(&a, 0, 5).ch, '.');
-    assert!(s[23].contains("Ptch") && s[23].contains("7Evt") && s[23].contains("8Rtch"), "{:?}", s[23]);
+    assert!(s[H - 1].contains("Ptch") && s[H - 1].contains("7Evt") && s[H - 1].contains("8Rtch"), "{:?}", s[H - 1]);
 }
 
 #[test]
@@ -307,7 +307,8 @@ fn screen_diff_sends_only_changes() {
     assert!(out.is_empty());
     s.text(1, 0, "a", 7, 0);
     s.diff(&mut out);
-    assert_eq!(out, b"\x1b[1;2H\x1b[0;37;40ma");
+    // Column 1 is sent as terminal column 3: the margin comes first.
+    assert_eq!(out, b"\x1b[1;3H\x1b[0;37;40ma");
 }
 
 #[test]
@@ -368,7 +369,7 @@ fn event_lane_places_reseeds_from_the_loops_modulators() {
     tap(&mut a, f(7));
     tap(&mut a, 4); // step 3: no modulators yet
     assert!(loop1(&a).events[2].is_empty());
-    assert!(screen(&a)[21].contains("no modulators"));
+    assert!(screen(&a)[H - 3].contains("no modulators"));
     tap(&mut a, keys::CIRCUMFLEX);
     assert_eq!(a.view, View::Step, "^ does not leave step mode");
     taps(&mut a, &[keys::ESC, keys::ESC]); // the first Esc closes the open drawer
@@ -505,7 +506,7 @@ fn a_group_is_added_filled_with_voices_and_edited_in_its_overview() {
     assert_eq!(sc.cell(11, 4).ch, '.');
 
     tap(&mut a, f(9)); // voice stack: first press opens the drawer
-    assert!(screen(&a)[20].contains("ohat") || screen(&a)[19].contains("ohat"));
+    assert!(screen(&a)[H - 4].contains("ohat") || screen(&a)[H - 5].contains("ohat"));
     tap(&mut a, f(9)); // second press: next voice
     assert_eq!(a.project.patterns.get(SlotRef::FIRST).unwrap().loops[3].name, "ohat");
     tap(&mut a, 4); // step 3 of ohat

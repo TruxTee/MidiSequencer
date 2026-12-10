@@ -1,6 +1,6 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 1.07
+**Version:** 1.10
 **Stage:** Build, opened by the owner on 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules). Earlier: discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
@@ -140,6 +140,15 @@ Known directions:
   managers' F8 edit goes away, freeing F8. `^` only enters: Esc alone leaves every editor,
   step mode included (replaces "`^` exits step mode" below; Esc still closes an open drawer
   first).
+- Screen emulator for Windows (agreed 2026-12-10, built 2026-12-10, see 6b): a window that shows the engine's
+  screen as the planned Pi monitor would, connected like `seq-remote` and sending keys the
+  same way. Settings: target resolution and diagonal (default 1024 x 768, 9.7"), and the
+  diagonal of the PC screen it runs on (default 14", Lenovo T480s; its pixel resolution is
+  read from Windows). Two views: true pixels (1024 x 768 window, 85 x 32 cells of 12 x 24
+  pixels, the 80 x 24 screen top-left as on the Pi console) and real size (scaled to the
+  panel's physical size, about 197 x 148 mm at 9.7"). Consolas stands in for Terminus. No
+  new libraries: Win32 drawing directly, as `seq-remote` does. Must ignore Windows display
+  scaling so the sizes hold.
 - Parameter dimensions rule (agreed 2026-12-10): the F-key cycles a parameter's primary
   value. With one additional dimension, Home and End step it down and up (pitch: octave;
   CC: mode). With two additional dimensions, Home cycles the first and End the second
@@ -532,6 +541,28 @@ the `^` / Esc / Tab rules (all from section 3).
 - Not verified: the channel change in the MIDI bytes; groups and choke by ear; the
   remount retry in the deploy script (no unit changed in this deploy).
 
+### Screen emulator (built 2026-12-10)
+- `seq-screen.exe [host[:port]] [--res 1024x768] [--diag 9.7] [--pc-diag 14] [--real]`.
+  Defaults: the Pi at 192.168.0.147:7700, 1024 x 768 at 9.7", PC screen 14". Ctrl+R
+  toggles true pixels and real size; Ctrl+Q quits. The title shows cells, millimetres and
+  a warning if the real size does not fit. Like `seq-remote`, it replaces any viewer.
+- Verified: 70 automated tests (ANSI parsing against the engine output split at many
+  points; real size on a 14" 1920 x 1080 screen = 1221 x 916 px). On the workstation
+  against the Pi: connects, draws the routing and home screens 1:1 in a 1024 x 768 client
+  area with the console colours; Esc reached the engine and the screen redrew. `--real`
+  sized the window to the formula (height 1032 px on the portrait 1080 x 2236 screen;
+  Windows capped the width).
+- Not verified: Ctrl+R toggling at runtime (Windows blocked synthetic input); the T480s
+  itself; F-keys and arrows from a real keyboard.
+- Screen size (decided 2026-12-10): one fixed grid, 85 x 32 cells (1024 x 768 in 12 x 24).
+  Column 0 stays blank as a left margin; the UI draws on the 84 columns right of it. Rows
+  from the bottom: F-keys (31), selection line (30), message or input (29). Lists, drawers
+  and the song sequence use every row above. `seq-remote` sizes its console to 85 x 32
+  (classic console only; Windows Terminal ignores it).
+- Verified: 70 tests (the margin and the shifted columns on the wire; bottom rows). Deployed
+  to the Pi; the emulator showed the home screen with margin and F-keys on the last row.
+- Not verified: `seq-remote` console sizing on the laptop; every view on the real panel.
+
 ## 7. Device mapping layer (agreed 2026-11-18)
 Hardware details (BCR32 included) are unknown, so the engine never sees raw device MIDI.
 - **Input:** a per-device profile file translates raw MIDI into engine actions, e.g.
@@ -563,6 +594,9 @@ then removed from this list.
   and keyboard plugged in.
 
 ## Changelog
+- 1.10 (2026-12-10): Fixed 85 x 32 screen with left margin; built and deployed.
+- 1.09 (2026-12-10): Screen emulator built; status in 6b.
+- 1.08 (2026-12-10): Screen emulator for Windows specified.
 - 1.07 (2026-12-10): Note: Pi console on 1024 x 768 with a 12 x 24 font.
 - 1.06 (2026-12-10): Milestone 4 built and deployed.
 - 1.05 (2026-12-10): Build stage opened for Milestone 4.

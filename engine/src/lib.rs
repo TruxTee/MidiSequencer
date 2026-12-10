@@ -10,4 +10,5 @@ pub mod remote;
 pub mod screen;
 pub mod sequencer;
 pub mod state;
+pub mod term;
 pub mod ui;
