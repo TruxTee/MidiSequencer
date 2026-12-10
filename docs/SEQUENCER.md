@@ -1,7 +1,7 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 0.31
-**Stage:** Discussion, owner returned to it on 2026-11-18 after Milestone 1 was verified. Nothing is built until the owner reopens the build stage.
+**Version:** 0.75
+**Stage:** Build, opened by the owner on 2026-12-10 for Milestone 2 (proof of concept). Discussion stage before that: 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
 
@@ -45,7 +45,7 @@ Known directions:
 - Live manipulation during playback.
 - Refining sequences: scales and modes, rhythmic additions, generative manipulation.
 - Step data as lanes with parameter locks (direction agreed 2026-11-18, not scheduled):
-  - A track is a grid: steps x lanes. Pitch, velocity, gate and probability are lanes, and so are
+  - A loop is a grid: steps x lanes. Pitch, velocity, gate and probability are lanes, and so are
     sound parameters (CC, NRPN, pitch bend). One rule for all.
   - Each cell (one step in one lane) is either locked with its own value or empty and uses the
     lane's default. Changing the default moves every empty cell; locked cells keep their value.
@@ -57,7 +57,7 @@ Known directions:
     parameter, the lock wins for its step, then the curve resumes from its current value.
   - Wire order at the same instant: notes, then locks, then curve points. Curve points may be
     thinned when the wire is busy, never sent late. Slides and curves send at tick rate.
-  - Open: curves per pattern, or per track across patterns (long builds).
+  - Open: curves per pattern, or spanning several patterns (long builds).
 - Harmony (direction agreed 2026-11-18, not scheduled; the owner is not a trained musician):
   - Default pitch entry by scale degree. A step stores a degree, so changing scale or root
     re-harmonises the whole pattern. Scales stored as 12-bit masks; a mode is a rotation.
@@ -65,9 +65,170 @@ Known directions:
     degree's pitch + accidental + transpose. It is relative: after a key change a step stays
     "a semitone above degree n". Where the scale has a semitone step, +1 lands on a scale note.
   - A raw MIDI note mode stays available as a switch, for typing exact pitches.
+  - Scale switch with a different note count (agreed 2026-12-10): each pattern remembers its
+    home scale, the scale it was programmed in. On playback a degree is turned into a pitch in
+    the home scale, then snapped to the nearest note of the scale now playing. Example: D minor
+    degrees 1 3 5 6 7 (D F A B♭ C) in D minor pentatonic play D F A A C. Non-destructive.
+    Open: which way a note snaps when two scale notes are equally near.
+  - Octave is stored per step separately from the degree. In step mode it is the pitch
+    parameter's second axis (Home/End), so it needs no F-key of its own.
   - Owner likes: a harmonic density control in the style of Mutable Instruments Marbles STEPS
     (from chromatic, remove notes until only the scale, then only its strongest degrees), and
     keyboard transpose (hold a key to transpose the running sequence live).
+- Structure and naming (agreed 2026-11-19/20):
+  - **Loop:** a run of steps with its own step counter, length and destination (synth on a
+    MIDI port and channel). Any type: notes, drums, continuous modulation, and so on.
+  - **Pattern:** the basic stored element. Holds its loops directly, any number and any type,
+    added and removed freely. Pattern a4 may hold bass, drums and a sampler; f2 only a drone,
+    percussion and a modulation loop. Loops have no slots of their own.
+  - **Chain:** an ordered list of pattern slots, e.g. f3 f2 a4 b3. Chains are stored in
+    project slots of their own; a song refers to chain slots, so a chain used twice is one
+    chain and an edit changes both uses.
+  - **Song:** a stored arrangement played once from start to end: a sequence of chains, e.g.
+    verse chain, chorus chain, verse chain. Holds the playing scale. Open: what each entry
+    holds beyond a chain (repeat count, mutes, tempo, transpose).
+  - **Project:** holds the slots and the structure (songs, chains) that refers to them.
+  - **Slot principle (agreed 2026-12-10):** one rule for every level. Songs, chains and
+    patterns each live in numbered project slots. A parent refers to its children's slots:
+    the project's song sequence to song slots, a song to chain slots, a chain to pattern slots.
+    The pattern is the last level with slots; its loops stay inside it.
+  - **Repeat:** the playback setting that starts again from the beginning (not "loop").
+  - "Track" is not a design term. It survives only as the BCR32 button labels T1–T4, which
+    pick the loop the encoders edit.
+  - Other sequencers differ: Hapax and Cirklon call a loop a pattern; Ableton calls it a clip
+    and calls a pattern a scene.
+- Slots, editors and library (agreed 2026-11-20):
+  - Each editor (pattern editor, loop step editor) works on a scratch buffer. Nothing in the
+    buffer is part of the project until stored.
+  - **Store** writes the pattern editor's buffer into a numbered project slot, e.g. f3.
+    Structure refers to slots, so two chains can both list f3. Editing f3 changes every use
+    inside the project.
+  - Nothing is shared across projects. The global library holds templates, which are copies.
+  - **Make template** copies the element being edited, with everything below it, into the
+    library. A pattern template carries its loops.
+  - **Select template** fills the current editor's buffer with a copy. The editor sets the
+    level: the pattern editor offers patterns (with their loops), the loop editor offers loops,
+    including loops inside pattern templates.
+  - Template and copy are independent afterwards; fixing one does not change the other.
+  - At a pattern change, loops of the old pattern stop (sounding notes get note-off) and loops
+    of the new pattern start.
+  - Pattern length is a pattern parameter, in steps, separate from its loops' lengths
+    (agreed 2026-12-10). When it is reached the chain advances. Shorter loops wrap within
+    the pattern; a loop longer than the pattern is cut off.
+- Main control surface (direction agreed 2026-12-10, not scheduled):
+  - Screen and computer keyboard on the Pi are the main interface. The keyboard manages,
+    navigates, selects, loads and stores. The BCR32 sets the musical values.
+  - Text-only look, on the real Linux console (no desktop), drawn with a terminal UI library
+    (ratatui). Only changed characters are redrawn, which keeps load off the shared core.
+  - The same UI runs over SSH from the laptop, so it is usable before the Pi has a screen.
+  - Owner's requirement: redraw single characters in 16 colours. The 16 palette entries can
+    be set to any RGB values.
+  - Console limits to confirm on the Pi: background may be limited to 8 colours; a 512-glyph
+    font may cut foreground to 8. A self-drawn fake text screen is the fallback if this bites.
+  - The Zero W has one USB data port: keyboard plus BCR32 needs a USB hub.
+  - Keys are read as press and release with timestamps (Linux input devices on the Pi), by
+    physical position, so the layout and the QWERTZ `^` dead key do not matter.
+  - F-keys are soft keys: their function depends on the current screen, which shows their labels.
+  - Screens (agreed 2026-12-10), navigated from a home screen, one per structure level:
+    - Project: settings and the song sequence.
+    - Song: settings, including the scale, and its chain sequence.
+    - Chain: the pattern sequence.
+    - Pattern: the loop arrangement.
+    - Loop: entered from the pattern; `^` opens the step editor.
+  - Navigation (agreed 2026-12-10): F-keys go one level deeper, Esc one level higher (an open
+    drawer closes first).
+  - Home screen: F12 switches composing/performance mode. F1 opens the pattern manager.
+  - Pattern manager: an 8 x 8 grid of the project's 64 pattern slots, selected with the
+    cursor keys. F-keys act on the selected slot:
+    - F1 store: writes the pattern editor's buffer into the slot. Name it (max 9 characters),
+      Return stores.
+    - F2 copy.
+    - F3 paste, with rename. Automatic rename counts up a number in the last characters;
+      the name can also be typed by hand.
+    - F4 append the slot to the parent element in focus (a pattern to the chain in focus).
+    - F5 focus: puts the slot's element in focus. Exactly one element of each class (song,
+      chain, pattern) is in focus at any time.
+    - F6 store in library (make template).
+    - F7 open from library: a library page with tree navigation; the element selected there
+      is copied into the selected grid slot.
+  - Chain manager and song manager work the same way, each an 8 x 8 grid of its own slots.
+    F4 appends a chain to the song in focus, a song to the project's song sequence.
+    Open: home-screen keys for the chain and song managers.
+  - Pages (agreed 2026-12-10): each manager is a book of 8 x 8 pages, as many as needed.
+    Pages are added and deleted by hand. The main page always exists and cannot be deleted.
+    A slot address is page plus slot.
+  - Opening a parent from the library (a chain or song) adds its children's pages to the
+    child books, e.g. a chain brings its pattern pages into the pattern book. The imported
+    parent refers to those pages.
+  - Slots on any page are never reordered.
+  - Deleting a page is refused while any element refers to one of its slots. The screen lists
+    the blocking elements so they can be cleared by hand.
+  - The playing scale is set per song.
+  - Transport (agreed 2026-12-10): play, pause, stop (returns to the cue), set position, set cue.
+    Transport keys are always active, except while typing (value entry and similar).
+    - Space = play/pause.
+    - Ö / Ä = move the position to the previous / next pattern in the song; holding the key
+      accelerates.
+    - `-` = set cue at the position.
+    - `.` = jump to cue. Keeps playing when playing, stays paused when paused.
+    - Stop = pause, then jump to cue (Space, then `.`); no key of its own.
+    - These keys sit outside the step-key block, so transport also works in step mode. The
+      arrow keys are free for cursors on grid screens. No jump-to-song-start key.
+    - A jump while playing happens at once in composing mode and at the end of the current
+      pattern in performance mode.
+  - Composing mode and performance mode (named 2026-12-10). Switched on the home screen.
+    For the proof of concept only the jump timing differs. Open: what else differs later.
+  - Step mode (agreed 2026-12-10): `^` enters it and `^` exits it. It edits the loop selected
+    before entering; to edit another loop, exit, select it, enter again. Loops are at most
+    32 steps for now. Parked for a later version: 64 steps, and how step mode reaches 33–64
+    (e.g. Page Up/Down); the design must not block it. The 4 x 8 key block maps to
+    steps 1–32, like the BCR32 encoders: `1–8`, `Q–I`, `A–K`, `Y–,` (QWERTZ labels).
+    - An F-key selects a step parameter (a lane).
+    - Pressing the same F-key again cycles through a small set of preset values for it.
+    - A step key writes the selected preset value into that step. Keys act on press.
+    - Each parameter remembers its selected preset when you switch away and back.
+    - Parameters include on/off, length, pitch, velocity and drum (the pitch that picks a
+      drum sound); more to follow.
+    - On/off has no presets (owner, 2026-12-10): a step key toggles the step. F1 selects it,
+      pressing F1 again does nothing, and Return offers no value entry.
+    - Return opens value entry: type an exact value. Return again stores it as a new preset of
+      the current parameter, globally (available everywhere).
+    - Shift+Return is reserved for storing a preset locally. No function yet; open what
+      "local" means (loop, pattern or project).
+    - Pitch takes scale degrees (presets and typed values), so key changes move it. Only
+      degrees that exist in the pattern's home scale are accepted (1–5 in a pentatonic scale,
+      up to 12 in chromatic). Drum takes fixed notes, typed as a MIDI number or a note name
+      (e.g. d2).
+    - Keys 9 and 0 stay plain digits for value entry (no octave shortcut).
+    - Every CC has its own lane. A preset typed as "cc vvv" (controller number, then value)
+      writes that value into CC cc's lane when a step key is hit.
+    - Second preset axis: the F-key cycles a parameter's presets; Home (Pos1) and End cycle a
+      second axis, defined per parameter. Pitch: the octave. CC: the mode. Lock = value for
+      that step only, reverting at the next step. Constant = sets the lane's default, so it
+      holds across the loop wherever there is no lock. Latch = value starts at that step and
+      stays until the next step with a value in that lane (no revert).
+      Parked for loop parameters: whether a latch carries over the loop end or reverts to the
+      default at step 1.
+      The selection is the pair of both axes.
+    - Backspace deletes the preset at the cursor.
+    - Screen: the 32 steps fill the upper part, showing the current parameter's value per
+      step. Layout 4 x 8 (mirrors the keys) or 2 x 16, selectable.
+    - Bottom line: the F-key parameter names. Line above it: each parameter's current
+      selection (preset and second-axis value), always visible, so it is clear what a step
+      key will write.
+    - An F-key opens a drawer with that parameter's presets, which unfolds upward and draws
+      over whatever is there. The F-key again and Home/End select inside it. Esc or a timeout
+      closes it; the selection stays. Open: timeout length.
+    - BCR32 in step mode: encoder n changes step n's value in the current parameter; the
+      screen updates live. The BCR32 is mainly a hands-on helper for setting values.
+      Open: how a turn uses the second axis (CC mode, pitch octave).
+    - Clearing: hold Del and hit step keys. Each step hit loses its value in the current
+      parameter only and follows the default again. Releasing Del restores the selected preset.
+    - Open: octave numbering for note names (C3 = 60 or C4 = 60).
+    - Long press dropped for now.
+  - Development runs the engine on the Pi. The laptop drives it through a small remote client
+    in one window: it sends key presses and releases to the Pi and shows the screen the Pi
+    sends back, over one network connection. The engine treats remote and local keys alike.
 
 Consequence: the core must make new ideas cheap to try. Extensibility is a first-class requirement.
 
@@ -165,7 +326,72 @@ Consequence: the core must make new ideas cheap to try. Extensibility is a first
   had the identical state file (checksum compared), the root marker was gone, the `/data` marker
   survived, `/data` mounted without recovery, and the owner confirmed PCR32 and playback.
 
-## 6. Device mapping layer (agreed 2026-11-18)
+## 6. Milestone 2: proof of concept (agreed 2026-12-10)
+Builds the structure, screens and step editor of section 3, in this order:
+1. Data model and saving: project, books of pages, slots for songs, chains and patterns,
+   loops, lanes, global presets, and the library on `/data`. The Milestone 1 state is
+   converted into pattern a1 with 4 loops.
+2. Playback: song, chain, pattern, pattern length, loops with their own lengths; lanes on/off,
+   length, pitch (degree and octave, home-scale snapping), velocity, drum, CC lanes with
+   lock, latch and constant. Transport with cue and the mode-dependent jump timing.
+3. Input layer: keys by physical position on the Pi, and the remote client on Windows.
+4. Screens: home, the three managers with pages, library page, chain, song, pattern, loop,
+   and step mode with drawers, value entry and presets.
+5. Encoders: PCR32/BCR32 encoders set step values in step mode.
+
+Defaults for parts not designed in discussion (owner approved 2026-12-10):
+- Pattern screen: a list of loops; F-keys add and delete a loop, set its destination (an
+  instrument from `routing.json`), its length, and the pattern length.
+- Chain and song screens: a list of entries; Del removes an entry. The song screen sets the
+  root and scale type: major, minor, dorian, major pentatonic, minor pentatonic, chromatic.
+- Tempo is a project setting. A new project has one song, one chain and one pattern, in focus.
+- Drawer timeout 2 s. Ties snap down. Note names use C3 = 60.
+- Encoders change the step's value directly, one unit per click, not through presets. Pitch
+  moves one degree per click and rolls into the next octave past the top degree. CC turns
+  write in the selected mode.
+
+Owner decisions during the build (2026-12-10):
+- Compose mode only for now; F12 does nothing yet, and jumps happen at once.
+- Pattern manager F8 edit opens the pattern's loop list: add a loop (with a name), delete it,
+  select it to set its length. `^` opens the selected loop in the step editor.
+Build assumptions (stated to the owner 2026-12-10, open to correction):
+- Editing is live on the stored pattern; there is no separate buffer. F1 in a manager creates
+  a new empty element in an empty slot, or renames a filled one.
+- Space plays the pattern being edited (loop list, step mode) on repeat; elsewhere it plays
+  the song in focus. At song end playback stops and returns to the cue.
+
+Verification: automated tests on Windows, the engine on the Pi, MIDI output via the monitor
+tool, screens rendered as text in tests. The owner verifies key feel, the real monitor and
+sound.
+
+**Status 2026-12-10: built and deployed; owner checks pending.**
+- Key map as built. Home: F1/F2/F3 pattern/chain/song manager, F5 tempo. Managers: F1 new or
+  rename, F2 copy, F3 paste, F4 append to focus, F5 focus, F6 store in library, F7 open from
+  library, F8 edit, F9 add page, F10 delete page, arrows move, Page Up/Down change page, Del
+  deletes the slot's element (refused while used, blockers listed). Loop list: F1 add, F2 or
+  Del delete, F3 loop length, F4 destination (cycles routing instruments), F5 pattern length.
+  Song screen: F1 root, F2 scale. Chain and song screens: Del removes an entry. Step mode:
+  Tab switches 4 x 8 / 2 x 16.
+- Choices made while building: the screen is drawn by a small own renderer (80 x 24, ASCII,
+  16 colours) instead of ratatui. Library templates work at manager level only; loop-level
+  templates are not built yet. A new CC lane's default is 64. A latch resets at loop start.
+  A step's drum value replaces its pitch. Typed tempo accepts decimals.
+- Remote client: `exchange/seq-remote.exe [host]`, default host 192.168.0.147, port 7700.
+  Ctrl+Q quits. The terminal needs 80 x 24.
+- Pi console and keyboard are coded (`--tty /dev/tty1 --keyboard auto`) but not enabled in
+  the unit and not tested: no monitor or keyboard on the Pi yet, and the unit change needs a
+  writable root.
+- Verified: 48 automated tests on Windows. On the Pi: the Milestone 1 state was converted
+  (kept as `state.m1.json`), the UI driven over the network with real key codes, notes and
+  clock seen leaving the engine with `aseqdump`. Timing with the UI running: worst lateness
+  1.0 to 4.0 ms per 10 s window; a frame costs about 1.1 ms to draw on the Zero.
+- Owner confirmed 2026-12-10: the laptop plays the engine's notes.
+- Not verified: the remote client's own key reading (needs a person at the keyboard), PCR32
+  encoders in step mode on the phone.
+- Follow-up candidate: real-time priority for the engine (unit change: CPUSchedulingPolicy or
+  LimitRTPRIO) to bring lateness back towards the 1.7 ms of Milestone 1.
+
+## 7. Device mapping layer (agreed 2026-11-18)
 Hardware details (BCR32 included) are unknown, so the engine never sees raw device MIDI.
 - **Input:** a per-device profile file translates raw MIDI into engine actions, e.g.
   "encoder 5 turned +2", "track button 3 pressed". It covers absolute vs relative encoder modes.
@@ -183,7 +409,7 @@ Hardware details (BCR32 included) are unknown, so the engine never sees raw devi
   parameter; encoder turn sets step note; encoder push toggles step on/off; start/stop and
   footswitch 1 toggle transport. Other controls are shown but inactive.
 
-## 7. Notes: small jobs for the next build
+## 8. Notes: small jobs for the next build
 Small fixes the owner has approved. They are collected here and done together in the next build,
 then removed from this list.
 - Pi clock after boot: the Zero has no battery clock and the read-only root keeps the saved time
@@ -191,6 +417,61 @@ then removed from this list.
   Log timestamps from the first seconds after boot are wrong. Harmless for the music.
 
 ## Changelog
+- 0.75 (2026-12-10): On/off is a toggle without presets.
+- 0.74 (2026-12-10): Owner confirmed sound on the laptop.
+- 0.73 (2026-12-10): Milestone 2 built and deployed; key map, choices and verification recorded.
+- 0.72 (2026-12-10): Compose mode only; F8 loop list; live editing and playback assumptions.
+- 0.71 (2026-12-10): Build stage opened; Milestone 2 plan and approved defaults.
+- 0.70 (2026-12-10): Page delete refused while referenced; blockers listed.
+- 0.69 (2026-12-10): Manager books of 8 x 8 pages; imported parents bring child pages;
+  no slot reordering.
+- 0.68 (2026-12-10): Grid managers for chains and songs; F4 append to focus, F5 focus,
+  F6/F7 library store and open.
+- 0.67 (2026-12-10): Transport keys Space, Ö, Ä, `-`, `.`, clear of the step-key block;
+  song-start key dropped.
+- 0.66 (2026-12-10): Transport moved to Space, N, M, C, V, B; arrows free for cursors.
+- 0.65 (2026-12-10): Navigation (F-keys deeper, Esc higher), home screen keys, pattern
+  manager with 8 x 8 slots.
+- 0.64 (2026-12-10): Composing/performance mode switched on the home screen.
+- 0.63 (2026-12-10): Jump timing depends on composing or performance mode.
+- 0.62 (2026-12-10): Pattern length as a pattern parameter decides when the chain advances.
+- 0.61 (2026-12-10): Position moves by pattern instead of bar.
+- 0.60 (2026-12-10): Transport keys always on; bar moves with acceleration; cue cycling;
+  stop as pause plus jump.
+- 0.59 (2026-12-10): Basic transport controls and their keys.
+- 0.58 (2026-12-10): Pattern is the last slotted level; loops stay inside.
+- 0.57 (2026-12-10): Slot principle for songs, chains and patterns.
+- 0.56 (2026-12-10): Chains get project slots; songs refer to them.
+- 0.55 (2026-12-10): A song is a sequence of chains.
+- 0.54 (2026-12-10): Screen hierarchy home → project → song → chain → pattern → loop;
+  playing scale per song.
+- 0.53 (2026-12-10): BCR32 encoders set step values in step mode.
+- 0.52 (2026-12-10): Presets stored globally; Shift+Return reserved for local presets.
+- 0.51 (2026-12-10): Selection line above F-key names; drawer closes by Esc or timeout.
+- 0.50 (2026-12-10): Step mode screen: step grid on top, preset drawers from the F-key strip.
+- 0.49 (2026-12-10): Loops limited to 32 steps for now; 64 parked for later.
+- 0.48 (2026-12-10): Step mode edits the loop selected before entering.
+- 0.47 (2026-12-10): Hold Del plus step keys clears the current parameter on those steps.
+- 0.46 (2026-12-10): Latch at loop end parked for loop parameters.
+- 0.45 (2026-12-10): CC latch mode added.
+- 0.44 (2026-12-10): CC lock and constant modes defined.
+- 0.43 (2026-12-10): One lane per CC; Home/End as second preset axis (pitch: octave,
+  CC: mode); octave loses its own F-key.
+- 0.42 (2026-12-10): Pitch entry limited to home-scale degrees; 9 and 0 stay digits; CC
+  presets typed as "cc vvv".
+- 0.41 (2026-12-10): Home scale with snap to nearest on scale switch; octave as its own lane.
+- 0.40 (2026-12-10): Pitch parameter takes scale degrees; note names belong to drum.
+- 0.39 (2026-12-10): Step parameters listed; Return for exact value entry and new presets,
+  Backspace deletes a preset.
+- 0.38 (2026-12-10): Step mode: F-keys pick parameter and cycle presets, step keys write
+  values; long press dropped.
+- 0.37 (2026-12-10): Step-mode key block, press/release input, remote client for development.
+- 0.36 (2026-12-10): Main interface direction: Pi screen and keyboard, text console UI.
+- 0.35 (2026-11-20): Patterns as basic element with any loops; project slots; library holds
+  templates only, editor level picks template level; "track" dropped. Replaces 0.34 library.
+- 0.34 (2026-11-19): System-wide library; projects, songs, chains, patterns refer to its elements.
+- 0.33 (2026-11-19): Song and project added to the naming.
+- 0.32 (2026-11-19): Naming agreed: loop, pattern, chain, repeat.
 - 0.31 (2026-11-18): Back to discussion stage (owner); build paused after Milestone 1.
 - 0.30 (2026-11-18): Milestone 1 verified end to end (power-cut test passed); notes item: Pi clock after boot.
 - 0.29 (2026-11-18): Harmony direction recorded: degree entry, accidental lane, density control, keyboard transpose.
