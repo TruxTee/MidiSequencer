@@ -5,7 +5,7 @@ use crate::control::{Control, Feedback, Transport, ENCODERS};
 use crate::keys::{self, KeyEvent, KeyKind};
 use crate::library::{self, Library, Row, Template};
 use crate::model::{
-    clip_name, hash32, next_name, note_name, Cell, Chain, Group, Instrument, Kind, Loop, LoopRow, Mod, Page, Pattern,
+    clip_name, hash32, next_name, note_name, Cell, Chain, DrumSound, Group, Instrument, Kind, Loop, LoopRow, Mod, Page, Pattern,
     Project, Rate, Retrigger, ScaleKind, Shape, SlotRef, Song, SysEvent, MAX_EVENTS, MAX_HITS, MAX_LOOPS, NAME_MAX,
     SLOTS, STEPS, SWING_MAX, SWING_MIN,
 };
@@ -474,7 +474,7 @@ impl App {
                     self.project.instruments[self.list_sel].name = name;
                 } else {
                     let port = self.project.instruments.get(self.list_sel).map_or(String::new(), |i| i.port.clone());
-                    self.project.instruments.push(Instrument { name, port, channel: 1 });
+                    self.project.instruments.push(Instrument::new(&name, &port, 1));
                     self.list_sel = self.project.instruments.len() - 1;
                 }
                 self.dirty = true;
@@ -892,6 +892,25 @@ impl App {
                     self.start_entry(Purpose::Choke, t);
                 }
                 Some(10) => self.err("choke is for voices of a group"),
+                Some(11) => match lp {
+                    Some(i) => {
+                        // none -> first group -> ... -> last group -> none. Choke numbers belong
+                        // to a group, so a move clears it.
+                        let next = match group {
+                            None if groups > 0 => Some(0),
+                            Some(g) if (g as usize) + 1 < groups => Some(g + 1),
+                            _ => None,
+                        };
+                        if let Some(l) = self.edited_loop_mut() {
+                            l.group = next;
+                            l.choke = None;
+                        }
+                        self.dirty = true;
+                        let want = if next.is_some() { LoopRow::Voice(i) } else { LoopRow::Loop(i) };
+                        self.select_row_of(want);
+                    }
+                    None => self.err("select a loop or voice to move it between groups"),
+                },
                 _ => {}
             },
         }
@@ -1142,6 +1161,9 @@ impl App {
             }
             keys::ENTER | keys::KP_ENTER if self.param == Param::On => self.err("On has no values: step keys toggle"),
             keys::ENTER | keys::KP_ENTER if self.param == Param::Event => self.fire_event(now),
+            keys::ENTER | keys::KP_ENTER | keys::BACKSPACE if self.param == Param::Drum && !self.drum_map().is_empty() => {
+                self.err("drums come from the instrument's drum map")
+            }
             keys::ENTER | keys::KP_ENTER => self.start_entry(Purpose::Value(self.param), String::new()),
             keys::BACKSPACE if self.param == Param::Event => self.err("events come from the loop's modulators"),
             keys::BACKSPACE => {
@@ -1172,14 +1194,25 @@ impl App {
         c.get(self.presets.selected[Param::Event.index()].min(c.len().saturating_sub(1))).copied()
     }
 
+    /// The drum map of the edited loop's instrument: when it has one, the Drum parameter
+    /// offers its sounds instead of the note presets.
+    fn drum_map(&self) -> &[DrumSound] {
+        self.edited_loop().map_or(&[], |l| self.project.drums(&l.dest))
+    }
+
     /// How many choices the F-key cycles through.
     fn choices(&self, p: Param) -> usize {
-        if p == Param::Event { self.event_choices().len() } else { self.presets.len(p) }
+        match p {
+            Param::Event => self.event_choices().len(),
+            Param::Drum if !self.drum_map().is_empty() => self.drum_map().len(),
+            _ => self.presets.len(p),
+        }
     }
 
     fn choice_label(&self, p: Param, i: usize) -> String {
         match p {
             Param::Event => self.event_choices().get(i).map_or("-".into(), |e| e.label()),
+            Param::Drum if !self.drum_map().is_empty() => self.drum_map().get(i).map_or("-".into(), |d| d.name.clone()),
             _ => self.presets.label(p, i),
         }
     }
@@ -1217,6 +1250,16 @@ impl App {
             let Some(evs) = l.events.get_mut(s) else { return };
             if !evs.contains(&e) && evs.len() < MAX_EVENTS {
                 evs.push(e);
+                self.dirty = true;
+            }
+            return;
+        }
+        let map = self.drum_map();
+        let mapped = (self.param == Param::Drum && !map.is_empty())
+            .then(|| map[self.presets.selected[Param::Drum.index()].min(map.len() - 1)].note);
+        if let Some(note) = mapped {
+            if let Some(l) = self.edited_loop_mut() {
+                l.drum.set(s, Cell::Lock(note as i16));
                 self.dirty = true;
             }
             return;
@@ -1514,7 +1557,7 @@ impl App {
                 [if filled { "Name" } else { "New" }, "Copy", "Pste", "Appd", "Focs", "Lib+", "Lib>", "", "+Pg", "-Pg", "", ""]
             }
             View::Library(_) => ["", "", "", "", "", "", "Open", "", "", "", "", ""],
-            View::Loops => ["Add", "Del", "LLen", "Dest", "PLen", "Mod", "LSwg", "PSwg", "Grp+", "Chok", "", ""],
+            View::Loops => ["Add", "Del", "LLen", "Dest", "PLen", "Mod", "LSwg", "PSwg", "Grp+", "Chok", "Grp", ""],
             View::Step => ["On", "Ptch", "Vel", "Len", "Drum", "CC", "Evt", "Rtch", "", "", "", ""],
             View::Group => ["On", "Ptch", "Vel", "Len", "Drum", "CC", "Evt", "Rtch", "Voic", "", "", ""],
             View::Routing => ["Add", "Del", "Name", "Port", "PTyp", "Chan", "Rig+", "Rig>", "", "", "", ""],
@@ -1712,7 +1755,10 @@ impl App {
         for (i, inst) in self.project.instruments.iter().enumerate().skip(first).take(shown) {
             let sel = i == self.list_sel;
             let found = resolve(&self.ports, &inst.port);
-            let line = format!("{:<10} {:<24} {:>3}  {}", inst.name, inst.port, inst.channel, found.map_or("missing", String::as_str));
+            let mut line = format!("{:<10} {:<24} {:>3}  {}", inst.name, inst.port, inst.channel, found.map_or("missing", String::as_str));
+            if !inst.drums.is_empty() {
+                line += &format!("  ({} drums)", inst.drums.len());
+            }
             let fg = if sel { BLACK } else if found.is_some() { WHITE } else { RED | BRIGHT };
             sc.text(2, 5 + i - first, &format!("{line:<w$}", w = W - 4), fg, if sel { WHITE } else { BLACK });
         }
@@ -1767,7 +1813,13 @@ impl App {
             Param::Length => (l.gate.value(s).to_string(), set(l.gate.cell(s))),
             Param::Drum => {
                 let v = l.drum.value(s);
-                (if v < 0 { "-".into() } else { note_name(v as i32) }, set(l.drum.cell(s)))
+                let named = self.project.drums(&l.dest).iter().find(|d| d.note as i16 == v);
+                let t = match named {
+                    Some(d) => d.name.clone(),
+                    None if v < 0 => "-".into(),
+                    None => note_name(v as i32),
+                };
+                (t, set(l.drum.cell(s)))
             }
             Param::Cc => match self.presets.current(Param::Cc) {
                 Some(Value::Cc { cc, .. }) => match l.cc_lane(cc) {

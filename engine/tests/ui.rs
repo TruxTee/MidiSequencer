@@ -1,7 +1,7 @@
 use seq_engine::control::Control;
 use seq_engine::keys::{self, KeyEvent, KeyKind};
 use seq_engine::library::Library;
-use seq_engine::model::{Cell, Instrument, Kind, Rate, Retrigger, Shape, SlotRef, SysEvent, Target};
+use seq_engine::model::{Cell, DrumSound, Instrument, Kind, LoopRow, Rate, Retrigger, Shape, SlotRef, SysEvent, Target};
 use seq_engine::presets::{CcMode, Dim, Param};
 use seq_engine::screen::{Screen, BLACK, GREEN, H};
 use seq_engine::sequencer::{Event, Sequencer, Source};
@@ -13,7 +13,7 @@ fn app() -> App {
     let dir = std::env::temp_dir().join(format!("seq-ui-{}-{}", std::process::id(), rand_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut st = State::new("a");
-    st.project.instruments = ["a", "b"].iter().map(|n| Instrument { name: n.to_string(), port: "x".into(), channel: 1 }).collect();
+    st.project.instruments = ["a", "b"].iter().map(|n| Instrument::new(n, "x", 1)).collect();
     App::new(st, seq, Library::load(&dir))
 }
 
@@ -560,4 +560,65 @@ fn routing_screen_edits_instruments_and_rigs_replace_them() {
     assert_eq!(a.view, View::Routing);
     let names: Vec<&str> = a.project.instruments.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(names, ["drums", "b", "synth"]);
+}
+
+#[test]
+fn f11_moves_a_loop_out_of_its_group_and_back() {
+    let mut a = app();
+    taps(&mut a, &[f(1), keys::CIRCUMFLEX]);
+    tap(&mut a, f(9));
+    enter(&mut a, "drums");
+    for name in ["kick", "hats", "bass"] {
+        tap(&mut a, f(1));
+        enter(&mut a, name);
+    }
+    tap(&mut a, f(10)); // a choke number on bass, still a voice
+    enter(&mut a, "2");
+    let bass = |a: &App| {
+        let l = &a.project.patterns.get(SlotRef::FIRST).unwrap().loops[3];
+        assert_eq!(l.name, "bass");
+        (l.group, l.choke)
+    };
+    assert_eq!(bass(&a), (Some(0), Some(2)));
+
+    tap(&mut a, f(11));
+    assert_eq!(bass(&a), (None, None), "out of the group, choke cleared");
+    let p = a.project.patterns.get(SlotRef::FIRST).unwrap();
+    assert_eq!(p.rows()[1], LoopRow::Loop(3), "ungrouped loops list first");
+    assert!(screen(&a)[5].contains("bass"), "the selection followed bass to row 1");
+    assert_eq!(screen_cell(&a, 2, 5).bg, seq_engine::screen::WHITE);
+
+    tap(&mut a, f(11));
+    assert_eq!(bass(&a).0, Some(0), "back into the only group");
+    tap(&mut a, f(11));
+    assert_eq!(bass(&a).0, None, "past the last group: out again");
+}
+
+#[test]
+fn drum_parameter_offers_the_instruments_drum_map() {
+    let mut a = app();
+    a.project.instruments[0].drums = [("sub", 35), ("snare", 38), ("chh", 42)]
+        .iter()
+        .map(|(n, k)| DrumSound { name: n.to_string(), note: *k })
+        .collect();
+    into_step_mode(&mut a);
+    tap(&mut a, f(5)); // Drum: the map's first sound
+    tap(&mut a, 2);
+    assert_eq!(loop1(&a).drum.value(0), 35);
+    tap(&mut a, f(5)); // next sound
+    tap(&mut a, f(5));
+    tap(&mut a, 3);
+    assert_eq!(loop1(&a).drum.value(1), 42);
+    tap(&mut a, f(5)); // past the end: back to the first
+    tap(&mut a, 4);
+    assert_eq!(loop1(&a).drum.value(2), 35);
+    let s = screen(&a);
+    assert!(s.iter().any(|r| r.contains("chh")), "steps and drawer show names");
+    tap(&mut a, keys::ENTER);
+    assert!(screen(&a)[H - 3].contains("drum map"), "no note presets while a map exists");
+
+    // A loop sending to an instrument without a map keeps the note presets (36 first).
+    a.project.patterns.get_mut(SlotRef::FIRST).unwrap().loops[0].dest = "b".into();
+    tap(&mut a, 5);
+    assert_eq!(loop1(&a).drum.value(3), 36);
 }

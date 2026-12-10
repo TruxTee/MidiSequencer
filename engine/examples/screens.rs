@@ -28,7 +28,7 @@ fn main() {
     st.project.instruments = ["track1", "track2"]
         .iter()
         .enumerate()
-        .map(|(i, n)| seq_engine::model::Instrument { name: n.to_string(), port: "Laptop".into(), channel: i as u8 + 1 })
+        .map(|(i, n)| seq_engine::model::Instrument::new(n, "Laptop", i as u8 + 1))
         .collect();
     let mut a = App::new(st, seq, Library::load(&std::env::temp_dir().join("seq-screens")));
     show(&a, 0, "home");

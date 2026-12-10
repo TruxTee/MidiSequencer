@@ -1,6 +1,6 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 1.10
+**Version:** 1.13
 **Stage:** Build, opened by the owner on 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules). Earlier: discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
@@ -562,6 +562,21 @@ the `^` / Esc / Tab rules (all from section 3).
 - Verified: 70 tests (the margin and the shifted columns on the wire; bottom rows). Deployed
   to the Pi; the emulator showed the home screen with margin and F-keys on the last row.
 - Not verified: `seq-remote` console sizing on the laptop; every view on the real panel.
+- Group membership key (decided 2026-12-10): F11 "Grp" on the loop list cycles the selected
+  loop through no group, each group in order, and back to no group. A move clears its choke
+  number (choke numbers belong to a group). F1 is unchanged. Verified by a test; deployed.
+- Drum maps (decided 2026-12-10): an instrument may carry a drum map, a list of named sounds
+  and their notes, stored with the project and in rigs. For loops sending to it, F5 Drum
+  cycles the map's sounds and steps show their names; Return and Backspace do not edit
+  note presets there. The routing screen shows the map size. No editor on the device yet:
+  maps come from files.
+- Example project (2026-12-10, `examples/demo_project.rs`): A minor, 122 BPM; drums
+  (Laptop ch 10, Sub Analog Drums map of 17 sounds), bass (ch 2), lead (ch 3). Patterns
+  a1 intro, a2 groove, a3 lead (two lead loops in thirds for the poly synth), a4 break;
+  chain a1 "demo" plays intro, groove x2, lead x2, break, lead x2. Installed on the Pi; the
+  previous project is kept as /data/seq/state.before-demo.json.
+- Verified: 72 tests (drum map choices, names, fallback to note presets). On the Pi: the
+  project loaded and all three instruments opened the Laptop port. Not verified: the sound.
 
 ## 7. Device mapping layer (agreed 2026-11-18)
 Hardware details (BCR32 included) are unknown, so the engine never sees raw device MIDI.
@@ -588,12 +603,22 @@ then removed from this list.
   from advancing, so the clock starts at the last writable boot until network time corrects it.
   Log timestamps from the first seconds after boot are wrong. Harmless for the music.
 - Pi console on a 1024 x 768 monitor (owner approved 2026-12-10): console font 12 x 24
-  (e.g. Terminus) in `/etc/default/console-setup`, giving 85 x 32 characters for the 80 x 24
-  screen. Engine unit gets `--tty /dev/tty1 --keyboard auto`; the login prompt on tty1 is
+  (e.g. Terminus) in `/etc/default/console-setup`, giving the 85 x 32 characters the engine
+  draws. Engine unit gets `--tty /dev/tty1 --keyboard auto`; the login prompt on tty1 is
   turned off. Root changes go through the deploy script's remount. Verify with the monitor
   and keyboard plugged in.
+- Chain pattern list editing (owner 2026-12-10): on the chain screen, at the cursor: add a
+  pattern after the cursor, move the entry up or down, repeat it. Markers inserted between
+  patterns: cue, loop in, loop out. A new chain has a loop in before the first pattern and a
+  loop out after the last. What cue and the loop markers do during playback is to be settled
+  before building.
+- Findability (owner 2026-12-10): pattern swing (loop list F8) and song root and scale (song
+  screen F1, F2) exist but the owner could not find them. Revisit in the key map cleanup.
 
 ## Changelog
+- 1.13 (2026-12-10): Notes: chain list editing and markers; findability of swing and scale.
+- 1.12 (2026-12-10): Drum maps on instruments; example project.
+- 1.11 (2026-12-10): F11 moves a loop between groups.
 - 1.10 (2026-12-10): Fixed 85 x 32 screen with left margin; built and deployed.
 - 1.09 (2026-12-10): Screen emulator built; status in 6b.
 - 1.08 (2026-12-10): Screen emulator for Windows specified.

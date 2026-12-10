@@ -31,7 +31,7 @@ fn insts() -> Vec<String> {
 
 /// Instruments "a" (channel 1) and "b" (channel 2), so loops sending to them play.
 fn routed(mut p: Project) -> Project {
-    p.instruments = insts().iter().enumerate().map(|(i, n)| Instrument { name: n.clone(), port: "x".into(), channel: i as u8 + 1 }).collect();
+    p.instruments = insts().iter().enumerate().map(|(i, n)| Instrument::new(n, "x", i as u8 + 1)).collect();
     p
 }
 
@@ -716,7 +716,7 @@ fn group_rows_and_removing_a_group_with_its_voices() {
 fn a_rig_from_the_library_replaces_the_instruments() {
     let dir = TempDir::new();
     let mut lib = Library::load(dir.path());
-    let rig = vec![Instrument { name: "drums".into(), port: "Laptop".into(), channel: 10 }];
+    let rig = vec![Instrument::new("drums", "Laptop", 10)];
     let (path, data) = lib.store(Template::Rig { name: "live".into(), instruments: rig.clone() });
     std::fs::write(&path, data).unwrap();
     let lib = Library::load(dir.path());

@@ -193,6 +193,22 @@ pub struct Instrument {
     pub port: String,
     /// 1..=16.
     pub channel: u8,
+    /// Named sounds of a drum instrument. Loops sending here pick drums by these names.
+    #[serde(default)]
+    pub drums: Vec<DrumSound>,
+}
+
+impl Instrument {
+    pub fn new(name: &str, port: &str, channel: u8) -> Self {
+        Instrument { name: name.into(), port: port.into(), channel, drums: Vec::new() }
+    }
+}
+
+/// One sound of a drum instrument and the note that plays it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrumSound {
+    pub name: String,
+    pub note: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -874,6 +890,11 @@ impl Project {
     /// Index of the instrument a loop sends to, by name.
     pub fn instrument_index(&self, name: &str) -> Option<usize> {
         self.instruments.iter().position(|i| i.name == name)
+    }
+
+    /// The drum map of the instrument a loop sends to; empty if it has none.
+    pub fn drums(&self, dest: &str) -> &[DrumSound] {
+        self.instrument_index(dest).map_or(&[], |i| &self.instruments[i].drums)
     }
 
     /// Points every loop that sends to `old` at `new`.
