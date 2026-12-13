@@ -9,7 +9,10 @@ RequiresMountsFor=/data
 [Service]
 User=flo
 WorkingDirectory=/data/seq/engine
-ExecStart=/data/seq/engine/seq-engine --state /data/seq/state.json --routing /data/seq/engine/routing.json --profile /data/seq/profiles/pcr32.json
+# The screen goes to the console on tty1 (getty is masked there) and the first keyboard is
+# read directly; the tty group lets the engine write to tty1.
+ExecStart=/data/seq/engine/seq-engine --state /data/seq/state.json --routing /data/seq/engine/routing.json --profile /data/seq/profiles/pcr32.json --tty /dev/tty1 --keyboard auto
+SupplementaryGroups=tty
 # Real-time scheduling: on the single-core Zero the engine then wakes on time even while
 # other processes run. Threads it starts inherit the policy. The kernel's RT throttle still
 # leaves 5 % of each second to normal processes, so a runaway loop cannot lock out SSH.

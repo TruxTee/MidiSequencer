@@ -1,20 +1,25 @@
 //! Pure timing core: no OS calls, no allocation in `advance`. Time is nanoseconds on any
-//! monotonic clock. Plays a playlist of pattern slots; each pattern runs for its own length,
-//! its loops wrap at theirs. MIDI clock runs at 24 PPQN; notes and CCs go through a small
-//! timed queue, so ratchet hits and swung steps can fall between clock ticks.
+//! monotonic clock. Plays a timeline: every row of a chain at once, one block per row, each
+//! pattern for its own length, its loops wrapping at theirs. MIDI clock runs at 24 PPQN; notes
+//! and CCs go through a small timed queue, so ratchet hits and swung steps can fall between
+//! clock ticks.
 
 use crate::model::{
-    hash32, Cell, Loop, Mod, PitchRamp, Project, Rate, Retrigger, Scale, Shape, SlotRef, SysEvent, Target, VelRamp,
-    MAX_CC_LANES, MAX_GATE_TICKS, MAX_HITS, MAX_LOOPS, MAX_MODS, SWING_MAX, SWING_MIN, TICKS_PER_STEP,
+    hash32, Cell, Id, Loop, Mod, Part, PitchRamp, Placed, Project, Rate, Retrigger, Scale, Shape, SysEvent, Target, Timeline,
+    VelRamp, MAX_CC_LANES, MAX_GATE_TICKS, MAX_HITS, MAX_LOOPS, MAX_MODS, MAX_ROWS, SWING_MAX, SWING_MIN, TEMPO_MAX, TEMPO_MIN,
+    TICKS_PER_STEP,
 };
 
 pub const PPQN: u64 = 24;
-pub const BPM_MILLI_MIN: u32 = 20_000;
-pub const BPM_MILLI_MAX: u32 = 300_000;
+pub const BPM_MILLI_MIN: u32 = TEMPO_MIN;
+pub const BPM_MILLI_MAX: u32 = TEMPO_MAX;
 /// Upper bound on items handled per advance() call, so a stalled caller cannot spin forever.
 const MAX_TICKS_PER_ADVANCE: u32 = 1024;
-/// Worst case per step: 16 loops x (8 hits + 8 CCs x 2 passes), with room to spare.
-const QUEUE: usize = 1024;
+/// Worst case per step on a busy chain: 4 rows x 32 loops x (8 hits + 8 CCs x 2 passes) / 3,
+/// with room to spare; a full queue drops items instead of allocating.
+const QUEUE: usize = 4096;
+/// One voice per loop per row.
+const VOICES: usize = MAX_ROWS * MAX_LOOPS;
 /// Span of a modulator at depth 100 %, per target.
 const SPAN_VELOCITY: f32 = 127.0;
 const SPAN_LENGTH: f32 = 24.0;
@@ -32,12 +37,12 @@ pub enum Event {
     Cc { inst: u8, cc: u8, value: u8 },
 }
 
-/// What the playlist is built from.
+/// What the timeline is built from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
-    Song(SlotRef),
+    Song(Id),
     /// One pattern on repeat, while it is being edited.
-    Pattern(SlotRef),
+    Pattern(Id),
 }
 
 #[derive(Clone, Copy)]
@@ -50,9 +55,17 @@ struct Sounding {
 
 #[derive(Clone, Copy)]
 enum Act {
-    On { lp: u8, inst: u8, note: u8, velocity: u8, off_ns: u64 },
-    Off { lp: u8, serial: u32 },
-    Cc { inst: u8, cc: u8, value: u8 },
+    On { v: u16, inst: u8, note: u8, velocity: u8, off_ns: u64 },
+    Off { v: u16, serial: u32 },
+    Cc { v: u16, inst: u8, cc: u8, value: u8 },
+}
+
+impl Act {
+    fn voice(&self) -> usize {
+        match *self {
+            Act::On { v, .. } | Act::Off { v, .. } | Act::Cc { v, .. } => v as usize,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -87,24 +100,31 @@ pub struct Sequencer {
     anchor_tick: u64,
     next_tick: u64,
     source: Source,
-    playlist: Vec<SlotRef>,
-    index: usize,
-    cue: usize,
-    /// Steps played in the current pattern.
-    step: u64,
-    sounding: [Option<Sounding>; MAX_LOOPS],
-    /// (group, choke number) per loop as of its last step: playing one cuts the others.
-    choke: [Option<(u8, u8)>; MAX_LOOPS],
+    timeline: Timeline,
+    /// The song step that plays next.
+    pos: u64,
+    /// The song step played last, None before the first.
+    last: Option<u64>,
+    /// The block each row played at the last step.
+    row_block: [Option<u16>; MAX_ROWS],
+    /// Instruments each row may not sound at the last step: a block on another row started
+    /// later.
+    silenced: [u64; MAX_ROWS],
+    // Voice state, one entry per loop per row (`row * MAX_LOOPS + loop`), allocated once.
+    sounding: Vec<Option<Sounding>>,
+    /// (group, choke number) per voice as of its last step: playing one cuts the others of
+    /// its row.
+    choke: Vec<Option<(u8, u8)>>,
     serial: u32,
     queue: Vec<Timed>,
     order: u64,
-    latched: [[Option<i16>; MAX_CC_LANES]; MAX_LOOPS],
+    latched: Vec<[Option<i16>; MAX_CC_LANES]>,
     /// The CC lane's value before modulation, as of the last step.
-    base_cc: [[i16; MAX_CC_LANES]; MAX_LOOPS],
-    last_cc: [[i16; MAX_CC_LANES]; MAX_LOOPS],
-    mods: [[ModRun; MAX_MODS]; MAX_LOOPS],
-    /// Reseed events seen per modulator since the pattern started.
-    reseeds: [[u32; MAX_MODS]; MAX_LOOPS],
+    base_cc: Vec<[i16; MAX_CC_LANES]>,
+    last_cc: Vec<[i16; MAX_CC_LANES]>,
+    mods: Vec<[ModRun; MAX_MODS]>,
+    /// Reseed events seen per modulator since the block started.
+    reseeds: Vec<[u32; MAX_MODS]>,
 }
 
 impl Sequencer {
@@ -115,21 +135,22 @@ impl Sequencer {
             anchor_ns: 0,
             anchor_tick: 0,
             next_tick: 0,
-            source: Source::Song(SlotRef::FIRST),
-            playlist: Vec::with_capacity(256),
-            index: 0,
-            cue: 0,
-            step: 0,
-            sounding: [None; MAX_LOOPS],
-            choke: [None; MAX_LOOPS],
+            source: Source::Song(Id::NONE),
+            timeline: Timeline::default(),
+            pos: 0,
+            last: None,
+            row_block: [None; MAX_ROWS],
+            silenced: [0; MAX_ROWS],
+            sounding: vec![None; VOICES],
+            choke: vec![None; VOICES],
             serial: 0,
             queue: Vec::with_capacity(QUEUE),
             order: 0,
-            latched: [[None; MAX_CC_LANES]; MAX_LOOPS],
-            base_cc: [[0; MAX_CC_LANES]; MAX_LOOPS],
-            last_cc: [[-1; MAX_CC_LANES]; MAX_LOOPS],
-            mods: [[MOD_RUN; MAX_MODS]; MAX_LOOPS],
-            reseeds: [[0; MAX_MODS]; MAX_LOOPS],
+            latched: vec![[None; MAX_CC_LANES]; VOICES],
+            base_cc: vec![[0; MAX_CC_LANES]; VOICES],
+            last_cc: vec![[-1; MAX_CC_LANES]; VOICES],
+            mods: vec![[MOD_RUN; MAX_MODS]; VOICES],
+            reseeds: vec![[0; MAX_MODS]; VOICES],
         }
     }
 
@@ -145,25 +166,34 @@ impl Sequencer {
         self.source
     }
 
-    pub fn position(&self) -> usize {
-        self.index
+    /// The song step that plays next.
+    pub fn position(&self) -> u64 {
+        self.pos
     }
 
-    pub fn cue(&self) -> usize {
-        self.cue
+    /// The song step played last (or the position before the first).
+    pub fn current_step(&self) -> u64 {
+        self.last.unwrap_or(self.pos)
     }
 
-    pub fn playlist(&self) -> &[SlotRef] {
-        &self.playlist
+    /// Where `.` returns to from the current position.
+    pub fn cue(&self) -> u64 {
+        self.timeline.cue_of(self.current_step())
     }
 
-    /// Step of the current pattern that is playing (or last played).
-    pub fn pattern_step(&self) -> u64 {
-        self.step.saturating_sub(1)
+    pub fn timeline(&self) -> &Timeline {
+        &self.timeline
     }
 
-    pub fn current_pattern(&self) -> Option<SlotRef> {
-        self.playlist.get(self.index).copied()
+    /// The chain playing, with its song step.
+    pub fn part(&self) -> Option<&Part> {
+        self.timeline.part_at(self.current_step())
+    }
+
+    /// The step of `pattern` that played last, if a block of it is playing.
+    pub fn step_in(&self, pattern: Id) -> Option<u64> {
+        let last = self.last?;
+        self.row_block.iter().flatten().map(|k| self.timeline.placed[*k as usize]).find(|p| p.pattern == pattern).map(|p| last - p.start)
     }
 
     fn tick_time(&self, tick: u64) -> u64 {
@@ -176,7 +206,6 @@ impl Sequencer {
     pub fn set_source(&mut self, source: Source, project: &Project, now_ns: u64, out: &mut impl FnMut(u64, Event)) {
         if source != self.source {
             self.source = source;
-            self.cue = 0;
             self.rebuild(project);
             self.jump(0, now_ns, out);
         } else {
@@ -184,20 +213,23 @@ impl Sequencer {
         }
     }
 
-    /// Re-reads the playlist after the structure changed; keeps the position where possible.
+    /// Re-reads the timeline after the project changed; keeps the position where possible.
+    /// Blocks are matched by index, so rows forget what they played when blocks change.
     pub fn rebuild(&mut self, project: &Project) {
+        let before = self.timeline.placed.clone();
         match self.source {
-            Source::Song(s) => project.song_playlist(s, &mut self.playlist),
-            Source::Pattern(p) => {
-                self.playlist.clear();
-                if project.patterns.get(p).is_some() {
-                    self.playlist.push(p);
+            Source::Song(s) => project.song_timeline(s, &mut self.timeline),
+            Source::Pattern(p) => project.pattern_timeline(p, &mut self.timeline),
+        }
+        if before != self.timeline.placed {
+            for row in 0..MAX_ROWS {
+                // A row whose block moved or went keeps its voices until the next step.
+                if self.row_block[row].is_some_and(|k| before.get(k as usize) != self.timeline.placed.get(k as usize)) {
+                    self.row_block[row] = None;
                 }
             }
         }
-        let last = self.playlist.len().saturating_sub(1);
-        self.index = self.index.min(last);
-        self.cue = self.cue.min(last);
+        self.pos = self.pos.min(self.timeline.len.saturating_sub(1));
     }
 
     /// Play from the position, or continue after a pause.
@@ -208,7 +240,7 @@ impl Sequencer {
         self.running = true;
         self.anchor_ns = now_ns;
         self.anchor_tick = self.next_tick;
-        let fresh = self.index == 0 && self.step == 0;
+        let fresh = self.pos == 0 && self.last.is_none();
         out(now_ns, if fresh { Event::Start } else { Event::Continue });
     }
 
@@ -221,16 +253,12 @@ impl Sequencer {
         out(now_ns, Event::Stop);
     }
 
-    pub fn set_cue(&mut self) {
-        self.cue = self.index;
-    }
-
-    /// Moves to a playlist entry at once. While running, the new pattern starts at the next
-    /// step boundary so MIDI clock keeps its spacing.
-    pub fn jump(&mut self, index: usize, now_ns: u64, out: &mut impl FnMut(u64, Event)) {
+    /// Moves to a song step at once. While running, it plays from the next step boundary so
+    /// MIDI clock keeps its spacing.
+    pub fn jump(&mut self, to: u64, now_ns: u64, out: &mut impl FnMut(u64, Event)) {
         self.release_all(now_ns, out);
-        self.index = index.min(self.playlist.len().saturating_sub(1));
-        self.step = 0;
+        self.pos = to.min(self.timeline.len.saturating_sub(1));
+        self.last = None;
         self.reset_lanes();
         if !self.running {
             self.next_tick -= self.next_tick % TICKS_PER_STEP;
@@ -239,7 +267,7 @@ impl Sequencer {
     }
 
     pub fn jump_to_cue(&mut self, now_ns: u64, out: &mut impl FnMut(u64, Event)) {
-        self.jump(self.cue, now_ns, out);
+        self.jump(self.cue(), now_ns, out);
     }
 
     /// Takes effect from the next tick; ticks already played keep their times.
@@ -300,12 +328,14 @@ impl Sequencer {
 
     fn act(&mut self, at: u64, act: Act, out: &mut impl FnMut(u64, Event)) {
         match act {
-            Act::On { lp, inst, note, velocity, off_ns } => {
+            Act::On { v, inst, note, velocity, off_ns } => {
                 // One note per loop: a new note ends the one still sounding, and the voices
-                // in its choke group.
-                let choke = self.choke[lp as usize];
-                for j in 0..MAX_LOOPS {
-                    if j == lp as usize || (choke.is_some() && self.choke[j] == choke) {
+                // of its row in its choke group.
+                let v = v as usize;
+                let choke = self.choke[v];
+                let row = v / MAX_LOOPS * MAX_LOOPS;
+                for j in row..row + MAX_LOOPS {
+                    if j == v || (choke.is_some() && self.choke[j] == choke) {
                         if let Some(s) = self.sounding[j].take() {
                             out(at, Event::NoteOff { inst: s.inst, note: s.note });
                         }
@@ -313,65 +343,114 @@ impl Sequencer {
                 }
                 self.serial = self.serial.wrapping_add(1);
                 out(at, Event::NoteOn { inst, note, velocity });
-                self.sounding[lp as usize] = Some(Sounding { inst, note, serial: self.serial });
-                self.push(off_ns, Act::Off { lp, serial: self.serial });
+                self.sounding[v] = Some(Sounding { inst, note, serial: self.serial });
+                self.push(off_ns, Act::Off { v: v as u16, serial: self.serial });
             }
-            Act::Off { lp, serial } => {
-                if let Some(s) = self.sounding[lp as usize].filter(|s| s.serial == serial) {
+            Act::Off { v, serial } => {
+                if let Some(s) = self.sounding[v as usize].filter(|s| s.serial == serial) {
                     out(at, Event::NoteOff { inst: s.inst, note: s.note });
-                    self.sounding[lp as usize] = None;
+                    self.sounding[v as usize] = None;
                 }
             }
-            Act::Cc { inst, cc, value } => out(at, Event::Cc { inst, cc, value }),
+            Act::Cc { inst, cc, value, .. } => out(at, Event::Cc { inst, cc, value }),
         }
     }
 
     fn step_start(&mut self, tick: u64, at: u64, project: &Project, out: &mut impl FnMut(u64, Event)) {
-        let len = self.current_pattern().and_then(|r| project.patterns.get(r)).map_or(0, |p| p.length as u64);
-        if self.step >= len {
-            self.release_all(at, out);
-            self.reset_lanes();
-            self.step = 0;
-            self.index += 1;
-            if self.index >= self.playlist.len() {
-                match self.source {
-                    Source::Pattern(_) => self.index = 0,
-                    Source::Song(_) => {
-                        // Song end: stop and return to the cue.
-                        self.running = false;
-                        out(at, Event::Stop);
-                        self.index = self.cue.min(self.playlist.len().saturating_sub(1));
-                        return;
-                    }
+        let t = &self.timeline;
+        if t.len == 0 {
+            return;
+        }
+        // A loop out sends playback back to its loop in.
+        if let Some((_, to)) = t.jumps.iter().find(|(from, _)| *from == self.pos) {
+            self.pos = *to;
+        }
+        if self.pos >= self.timeline.len {
+            if self.timeline.repeat {
+                self.pos = 0;
+            } else {
+                // Song end: stop and return to the cue.
+                let cue = self.timeline.cue_of(self.timeline.len - 1);
+                self.running = false;
+                self.release_all(at, out);
+                self.reset_lanes();
+                out(at, Event::Stop);
+                self.pos = cue;
+                self.last = None;
+                return;
+            }
+        }
+        let pos = self.pos;
+        // Per row the block covering this step that started last: a block starting cuts the
+        // one before.
+        let mut active: [Option<u16>; MAX_ROWS] = [None; MAX_ROWS];
+        for (k, p) in self.timeline.placed.iter().enumerate() {
+            if p.start <= pos && pos < p.end {
+                let r = p.row as usize;
+                if active[r].is_none_or(|a| self.timeline.placed[a as usize].start <= p.start) {
+                    active[r] = Some(k as u16);
                 }
             }
         }
-        let Some(pattern) = self.current_pattern().and_then(|r| project.patterns.get(r)) else {
-            return;
-        };
+        // Per instrument the block that started most recently plays; ties go to the lower row.
+        let mut winner: [Option<(u64, usize)>; 64] = [None; 64];
+        for (r, a) in active.iter().enumerate() {
+            let Some(p) = a.map(|k| self.timeline.placed[k as usize]) else { continue };
+            for (i, w) in winner.iter_mut().enumerate() {
+                if p.insts & (1 << i) != 0 && w.is_none_or(|(s, _)| p.start > s) {
+                    *w = Some((p.start, r));
+                }
+            }
+        }
+        for (r, a) in active.iter().enumerate() {
+            let starts = a.is_some_and(|k| self.timeline.placed[k as usize].start == pos);
+            if *a != self.row_block[r] || starts {
+                self.release_row(r, at, out);
+                self.reset_row(r);
+            }
+            self.row_block[r] = *a;
+            self.silenced[r] = winner.iter().enumerate().filter(|(_, w)| w.is_some_and(|(_, wr)| wr != r)).fold(0, |m, (i, _)| m | 1 << i);
+            if let Some(k) = *a {
+                let p = self.timeline.placed[k as usize];
+                self.play_block(r, &p, pos - p.start, tick, at, project);
+            }
+        }
+        self.last = Some(pos);
+        self.pos += 1;
+    }
+
+    /// One step of the block on row `row`; `step` counts from the block's start.
+    fn play_block(&mut self, row: usize, p: &Placed, step: u64, tick: u64, at: u64, project: &Project) {
+        let Some(pattern) = project.patterns.get(p.pattern) else { return };
         let playing = project.playing_scale();
-        let step = self.step;
+        let solo = pattern.any_solo();
         let step_ns = self.tick_time(tick + TICKS_PER_STEP) - at;
         for (i, lp) in pattern.loops.iter().take(MAX_LOOPS).enumerate() {
-            self.choke[i] = lp.group.zip(lp.choke);
+            let v = row * MAX_LOOPS + i;
+            self.choke[v] = lp.group.zip(lp.choke);
             let Some(inst) = project.instrument_index(&lp.dest) else {
                 continue;
             };
+            if inst < 64 && self.silenced[row] & (1 << inst) != 0 {
+                continue;
+            }
             let ls = (step % lp.length.max(1) as u64) as usize;
             if ls == 0 {
-                self.latched[i] = [None; MAX_CC_LANES];
+                self.latched[v] = [None; MAX_CC_LANES];
             }
-            self.mods_at_step(i, lp, ls, tick, at);
+            self.mods_at_step(v, lp, ls, tick, at);
             // Swing delays every second step of the loop, with everything on it.
-            let swing = lp.swing.unwrap_or(pattern.swing).clamp(SWING_MIN, SWING_MAX) as u64;
+            let swing = lp.swing.or(pattern.swing).unwrap_or(p.swing).clamp(SWING_MIN, SWING_MAX) as u64;
             let delay = if step % 2 == 1 { step_ns * (swing - SWING_MIN as u64) / SWING_MIN as u64 } else { 0 };
             let when = at + delay;
             // Order at one instant: lanes returning to their default, then notes, then step values.
-            self.ccs(i, inst as u8, lp, ls, CcPass::Defaults, tick, when);
-            self.note(i, inst as u8, lp, ls, &pattern.home, &playing, tick, when, step_ns);
-            self.ccs(i, inst as u8, lp, ls, CcPass::Values, tick, when);
+            self.ccs(v, inst as u8, lp, ls, CcPass::Defaults, tick, when);
+            // A muted loop sounds no note, so it cuts no voice of its choke group either.
+            if pattern.audible(i, solo) {
+                self.note(v, inst as u8, lp, ls, &pattern.home, &playing, tick, when, step_ns);
+            }
+            self.ccs(v, inst as u8, lp, ls, CcPass::Values, tick, when);
         }
-        self.step += 1;
     }
 
     /// Loop start, retrigger and reseed events, before any lane reads its modulator.
@@ -454,7 +533,7 @@ impl Sequencer {
             let noise = hash32(tick as u32 ^ hash32(k as u32 + 1));
             let v = velocity * vel_ramp.percent(k, hits as usize, noise) / 100;
             let on = at + k as u64 * spacing;
-            let act = Act::On { lp: i as u8, inst, note: note.clamp(0, 127) as u8, velocity: v.clamp(1, 127) as u8, off_ns: on + len };
+            let act = Act::On { v: i as u16, inst, note: note.clamp(0, 127) as u8, velocity: v.clamp(1, 127) as u8, off_ns: on + len };
             self.push(on, act);
         }
     }
@@ -487,28 +566,33 @@ impl Sequencer {
         let value = value.clamp(0, 127);
         if self.last_cc[i][j] != value {
             self.last_cc[i][j] = value;
-            self.push(at, Act::Cc { inst, cc: cc & 0x7F, value: value as u8 });
+            self.push(at, Act::Cc { v: i as u16, inst, cc: cc & 0x7F, value: value as u8 });
         }
     }
 
     /// Between steps, modulated CC lanes follow their modulator at clock rate.
     fn stream_mods(&mut self, tick: u64, at: u64, project: &Project) {
-        let Some(pattern) = self.current_pattern().and_then(|r| project.patterns.get(r)) else {
-            return;
-        };
-        for (i, lp) in pattern.loops.iter().take(MAX_LOOPS).enumerate() {
-            if lp.mods.is_empty() {
-                continue;
-            }
-            let Some(inst) = project.instrument_index(&lp.dest) else {
-                continue;
-            };
-            for (j, cl) in lp.ccs.iter().take(MAX_CC_LANES).enumerate() {
-                if lp.mod_index(Target::Cc(cl.cc)).is_none() {
+        for row in 0..MAX_ROWS {
+            let Some(k) = self.row_block[row] else { continue };
+            let Some(pattern) = project.patterns.get(self.timeline.placed[k as usize].pattern) else { continue };
+            for (i, lp) in pattern.loops.iter().take(MAX_LOOPS).enumerate() {
+                if lp.mods.is_empty() {
                     continue;
                 }
-                let m = (self.modulation(i, lp, Target::Cc(cl.cc), tick, at) * SPAN_CC).round() as i16;
-                self.send_cc(i, j, inst as u8, cl.cc, self.base_cc[i][j] + m, at);
+                let Some(inst) = project.instrument_index(&lp.dest) else {
+                    continue;
+                };
+                if inst < 64 && self.silenced[row] & (1 << inst) != 0 {
+                    continue;
+                }
+                let v = row * MAX_LOOPS + i;
+                for (j, cl) in lp.ccs.iter().take(MAX_CC_LANES).enumerate() {
+                    if lp.mod_index(Target::Cc(cl.cc)).is_none() {
+                        continue;
+                    }
+                    let m = (self.modulation(v, lp, Target::Cc(cl.cc), tick, at) * SPAN_CC).round() as i16;
+                    self.send_cc(v, j, inst as u8, cl.cc, self.base_cc[v][j] + m, at);
+                }
             }
         }
     }
@@ -523,12 +607,33 @@ impl Sequencer {
         }
     }
 
+    /// Ends the notes of one row and drops what it still had queued.
+    fn release_row(&mut self, row: usize, at: u64, out: &mut impl FnMut(u64, Event)) {
+        let voices = row * MAX_LOOPS..(row + 1) * MAX_LOOPS;
+        self.queue.retain(|t| !voices.contains(&t.act.voice()));
+        for slot in &mut self.sounding[voices] {
+            if let Some(s) = slot.take() {
+                out(at, Event::NoteOff { inst: s.inst, note: s.note });
+            }
+        }
+    }
+
+    fn reset_row(&mut self, row: usize) {
+        for v in row * MAX_LOOPS..(row + 1) * MAX_LOOPS {
+            self.latched[v] = [None; MAX_CC_LANES];
+            self.last_cc[v] = [-1; MAX_CC_LANES];
+            self.mods[v] = [MOD_RUN; MAX_MODS];
+            self.choke[v] = None;
+            self.reseeds[v] = [0; MAX_MODS];
+        }
+    }
+
     fn reset_lanes(&mut self) {
-        self.latched = [[None; MAX_CC_LANES]; MAX_LOOPS];
-        self.last_cc = [[-1; MAX_CC_LANES]; MAX_LOOPS];
-        self.mods = [[MOD_RUN; MAX_MODS]; MAX_LOOPS];
-        self.choke = [None; MAX_LOOPS];
-        self.reseeds = [[0; MAX_MODS]; MAX_LOOPS];
+        for r in 0..MAX_ROWS {
+            self.reset_row(r);
+        }
+        self.row_block = [None; MAX_ROWS];
+        self.silenced = [0; MAX_ROWS];
     }
 }
 

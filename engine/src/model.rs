@@ -3,7 +3,6 @@
 //! lanes of step cells. Pure data: no I/O.
 
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
 pub const STEPS: usize = 32;
 pub const SLOTS: usize = 64;
@@ -16,8 +15,16 @@ pub const MAX_HITS: i16 = 8;
 /// One per target lane: four note lanes plus the CC lanes.
 pub const MAX_MODS: usize = 4 + MAX_CC_LANES;
 pub const MAX_EVENTS: usize = 8;
+/// Song grid in steps: the default length of new patterns and loops, and the chain screen's
+/// cell.
+pub const DEFAULT_GRID: u8 = 16;
+/// Pages that play at once in one chain; blocks on further pages stay silent.
+pub const MAX_ROWS: usize = 16;
 pub const SWING_MIN: u8 = 50;
 pub const SWING_MAX: u8 = 75;
+pub const TEMPO_MIN: u32 = 20_000;
+pub const TEMPO_MAX: u32 = 300_000;
+pub const DEFAULT_TEMPO: u32 = 120_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cell {
@@ -500,6 +507,11 @@ pub struct Loop {
     /// Voices of one group with the same number cut each other off.
     #[serde(default)]
     pub choke: Option<u8>,
+    /// Live mixing state, like a desk's buttons: not saved.
+    #[serde(skip)]
+    pub mute: bool,
+    #[serde(skip)]
+    pub solo: bool,
 }
 
 impl Loop {
@@ -523,6 +535,8 @@ impl Loop {
             events: vec![Vec::new(); STEPS],
             group: None,
             choke: None,
+            mute: false,
+            solo: false,
         }
     }
 
@@ -583,6 +597,17 @@ impl Loop {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     pub name: String,
+    /// Live mixing state for all its voices: not saved.
+    #[serde(skip)]
+    pub mute: bool,
+    #[serde(skip)]
+    pub solo: bool,
+}
+
+impl Group {
+    pub fn new(name: &str) -> Self {
+        Group { name: name.into(), mute: false, solo: false }
+    }
 }
 
 /// One row of a pattern's loop list.
@@ -596,22 +621,43 @@ pub enum LoopRow {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pattern {
+    #[serde(default)]
+    pub id: Id,
     pub name: String,
     /// Steps until the chain moves on.
     pub length: u8,
     /// The scale the pattern was programmed in; its degrees mean notes of this scale.
     pub home: Scale,
     pub loops: Vec<Loop>,
-    /// Percent of a step pair the first step takes: 50 straight .. 75.
-    #[serde(default = "straight")]
-    pub swing: u8,
+    /// Own swing, 50 straight .. 75; None follows the chain that plays the pattern.
+    #[serde(default, rename = "own_swing")]
+    pub swing: Option<u8>,
     #[serde(default)]
     pub groups: Vec<Group>,
+    /// Swing as files from before chain swing stored it; `Project::normalise` converts it.
+    #[serde(default, rename = "swing", skip_serializing)]
+    pub old_swing: Option<u8>,
 }
 
 impl Pattern {
     pub fn new(name: &str, home: Scale) -> Self {
-        Pattern { name: name.into(), length: 16, home, loops: Vec::new(), swing: SWING_MIN, groups: Vec::new() }
+        Pattern { id: Id::NONE, name: name.into(), length: 16, home, loops: Vec::new(), swing: None, groups: Vec::new(), old_swing: None }
+    }
+
+    /// Any loop or group soloed: then only soloed ones play.
+    pub fn any_solo(&self) -> bool {
+        self.loops.iter().any(|l| l.solo) || self.groups.iter().any(|g| g.solo)
+    }
+
+    /// Whether loop `i` plays: solo wins over mute, a group's buttons cover its voices.
+    pub fn audible(&self, i: usize, any_solo: bool) -> bool {
+        let Some(l) = self.loops.get(i) else { return false };
+        let g = l.group.and_then(|g| self.groups.get(g as usize));
+        if any_solo {
+            l.solo || g.is_some_and(|g| g.solo)
+        } else {
+            !(l.mute || g.is_some_and(|g| g.mute))
+        }
     }
 
     /// Loops of their own first, then each group followed by its voices.
@@ -646,17 +692,231 @@ impl Pattern {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chain {
+    #[serde(default)]
+    pub id: Id,
     pub name: String,
-    pub entries: Vec<SlotRef>,
+    /// Patterns placed on the chain's timeline; each sits on the row of its pattern's page.
+    #[serde(default)]
+    pub blocks: Vec<Block>,
+    /// Loop and cue markers at step positions.
+    #[serde(default)]
+    pub marks: Vec<Mark>,
+    /// Swing of the patterns that follow the chain: 50 straight .. 75.
+    #[serde(default = "straight")]
+    pub swing: u8,
+    /// The pattern list of files from before timelines; `Project::normalise` converts it.
+    #[serde(default, rename = "entries", skip_serializing)]
+    pub old_entries: Vec<ChainItem>,
+}
+
+impl Chain {
+    /// A new chain loops: a loop in at its start and a loop out at its end, which follows
+    /// the end as blocks are appended.
+    pub fn new(name: &str) -> Self {
+        Chain {
+            id: Id::NONE,
+            name: name.into(),
+            blocks: Vec::new(),
+            marks: vec![Mark { step: 0, kind: Marker::LoopIn }, Mark { step: 0, kind: Marker::LoopOut }],
+            swing: SWING_MIN,
+            old_entries: Vec::new(),
+        }
+    }
+
+    pub fn patterns(&self) -> impl Iterator<Item = Id> + '_ {
+        self.blocks.iter().map(|b| b.pattern)
+    }
+}
+
+/// One appearance of a pattern on a chain's timeline (a DAW's clip). Editing the pattern
+/// changes all its blocks; moving or deleting a block touches only that one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Block {
+    pub pattern: Id,
+    /// Absolute step in the chain, so a chain plays the same in every song.
+    pub start: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mark {
+    pub step: u32,
+    pub kind: Marker,
+}
+
+/// One entry of a chain list as files from before timelines stored it: a pattern, or a marker
+/// between patterns. Untagged, so files from before markers (plain references) still load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ChainItem {
+    Pattern(Id),
+    Marker(Marker),
+}
+
+impl ChainItem {
+    pub fn pattern(&self) -> Option<Id> {
+        match self {
+            ChainItem::Pattern(r) => Some(*r),
+            ChainItem::Marker(_) => None,
+        }
+    }
+
+    pub fn pattern_mut(&mut self) -> Option<&mut Id> {
+        match self {
+            ChainItem::Pattern(r) => Some(r),
+            ChainItem::Marker(_) => None,
+        }
+    }
+}
+
+/// Playback reaching a loop out goes back to the loop in before it, until the player stops.
+/// A cue marks where `.` and the song's end return to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Marker {
+    LoopIn,
+    LoopOut,
+    Cue,
+}
+
+impl Marker {
+    pub fn label(self) -> &'static str {
+        match self {
+            Marker::LoopIn => "loop in",
+            Marker::LoopOut => "loop out",
+            Marker::Cue => "cue",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Song {
+    #[serde(default)]
+    pub id: Id,
     pub name: String,
     /// The playing scale: every pattern snaps to it.
     pub scale: Scale,
-    pub entries: Vec<SlotRef>,
+    pub entries: Vec<Id>,
+    /// 0 in files from before song tempo; `Project::normalise` fills it.
+    #[serde(default)]
+    pub tempo_milli: u32,
+    /// Steps per grid cell: new patterns and loops get it as their length.
+    #[serde(default = "default_grid")]
+    pub grid: u8,
 }
+
+fn default_grid() -> u8 {
+    DEFAULT_GRID
+}
+
+impl Song {
+    pub fn new(name: &str, scale: Scale, tempo_milli: u32) -> Self {
+        Song { id: Id::NONE, name: name.into(), scale, entries: Vec::new(), tempo_milli, grid: DEFAULT_GRID }
+    }
+}
+
+/// A song (or one pattern) as the sequencer plays it: every block at its song step. Built
+/// outside the timing path whenever the project changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Timeline {
+    pub placed: Vec<Placed>,
+    /// The chains in order, each at its song step.
+    pub parts: Vec<Part>,
+    /// Loop outs: reaching the first step jumps to the second.
+    pub jumps: Vec<(u64, u64)>,
+    /// Cue markers at song steps.
+    pub cues: Vec<u64>,
+    pub len: u64,
+    /// Steps per grid cell, for jumps and the position shown.
+    pub grid: u64,
+    /// Starts again at its end (a pattern being edited) instead of stopping.
+    pub repeat: bool,
+}
+
+/// One block on the song's timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub pattern: Id,
+    pub start: u64,
+    pub end: u64,
+    /// Playback row: the pattern's page, counted among the pages its chain uses.
+    pub row: u8,
+    /// The chain's swing, for a pattern that follows it.
+    pub swing: u8,
+    /// Instruments its loops send to, one bit per instrument index below 64.
+    pub insts: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub chain: Id,
+    pub start: u64,
+    pub len: u64,
+}
+
+impl Timeline {
+    /// The chain playing at song step `at`.
+    pub fn part_at(&self, at: u64) -> Option<&Part> {
+        self.parts.iter().rev().find(|p| p.start <= at)
+    }
+
+    /// Where `.` and the song's end return to from `at`: the nearest cue at or before it in
+    /// the same chain, else the chain's start.
+    pub fn cue_of(&self, at: u64) -> u64 {
+        let Some(p) = self.part_at(at) else { return 0 };
+        self.cues.iter().copied().filter(|c| *c >= p.start && *c <= at).max().unwrap_or(p.start)
+    }
+}
+
+/// Hidden identity of a pattern, chain or song, unique within its kind in a project. Every
+/// reference points to an ID; the grid slot is only where the element is shown. 0 is none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct Id(pub u32);
+
+impl Id {
+    pub const NONE: Id = Id(0);
+
+    /// The ID an element gets from the slot it sat in when files referenced slots. Old
+    /// references to that slot read as the same ID, so they need no rewriting.
+    pub fn from_slot(r: SlotRef) -> Id {
+        Id(r.page as u32 * SLOTS as u32 + r.slot as u32 + 1)
+    }
+}
+
+/// Reads an ID, or a slot reference as files from before IDs wrote it.
+impl<'de> Deserialize<'de> for Id {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Id, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Id(u32),
+            Slot(SlotRef),
+        }
+        Ok(match Raw::deserialize(d)? {
+            Raw::Id(n) => Id(n),
+            Raw::Slot(r) => Id::from_slot(r),
+        })
+    }
+}
+
+/// Patterns, chains and songs: what a book holds.
+pub trait Element {
+    fn id(&self) -> Id;
+    fn set_id(&mut self, id: Id);
+}
+
+macro_rules! element {
+    ($($t:ty),*) => {$(
+        impl Element for $t {
+            fn id(&self) -> Id {
+                self.id
+            }
+            fn set_id(&mut self, id: Id) {
+                self.id = id;
+            }
+        }
+    )*};
+}
+element!(Pattern, Chain, Song);
 
 /// Page (0 = main page) and slot (0..64, row-major) in a book.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -669,24 +929,23 @@ impl SlotRef {
     pub const FIRST: SlotRef = SlotRef { page: 0, slot: 0 };
 }
 
-/// "f3" on the main page (row f, column 3), "2.f3" on page 2.
-impl fmt::Display for SlotRef {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let row = (b'a' + self.slot / 8) as char;
-        let col = self.slot % 8 + 1;
-        if self.page == 0 { write!(f, "{row}{col}") } else { write!(f, "{}.{row}{col}", self.page + 1) }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page<T> {
     pub name: String,
+    /// The library import this page came with; empty for the project's own pages.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
     pub slots: Vec<Option<T>>,
 }
 
 impl<T> Page<T> {
     pub fn new(name: &str) -> Self {
-        Page { name: name.into(), slots: (0..SLOTS).map(|_| None).collect() }
+        Page { name: name.into(), folder: String::new(), slots: (0..SLOTS).map(|_| None).collect() }
+    }
+
+    /// "drums", or "demo/drums" for a page that came with the import "demo".
+    pub fn label(&self) -> String {
+        if self.folder.is_empty() { self.name.clone() } else { format!("{}/{}", self.folder, self.name) }
     }
 }
 
@@ -700,11 +959,12 @@ impl<T> Book<T> {
         Book { pages: vec![Page::new("main")] }
     }
 
-    pub fn get(&self, r: SlotRef) -> Option<&T> {
+    /// The element shown in slot `r`.
+    pub fn at(&self, r: SlotRef) -> Option<&T> {
         self.pages.get(r.page as usize)?.slots.get(r.slot as usize)?.as_ref()
     }
 
-    pub fn get_mut(&mut self, r: SlotRef) -> Option<&mut T> {
+    pub fn at_mut(&mut self, r: SlotRef) -> Option<&mut T> {
         self.pages.get_mut(r.page as usize)?.slots.get_mut(r.slot as usize)?.as_mut()
     }
 
@@ -722,12 +982,59 @@ impl<T> Book<T> {
         })
     }
 
+}
+
+impl<T: Element> Book<T> {
+    pub fn get(&self, id: Id) -> Option<&T> {
+        self.pages.iter().flat_map(|p| p.slots.iter().flatten()).find(|v| v.id() == id && id != Id::NONE)
+    }
+
+    pub fn get_mut(&mut self, id: Id) -> Option<&mut T> {
+        self.pages.iter_mut().flat_map(|p| p.slots.iter_mut().flatten()).find(|v| v.id() == id && id != Id::NONE)
+    }
+
+    /// The slot the element with `id` is shown in.
+    pub fn find(&self, id: Id) -> Option<SlotRef> {
+        self.filled().find(|(_, v)| v.id() == id && id != Id::NONE).map(|(r, _)| r)
+    }
+
+    /// The ID of the element in slot `r`.
+    pub fn id_at(&self, r: SlotRef) -> Option<Id> {
+        self.at(r).map(Element::id)
+    }
+
+    /// One more than the highest ID in use.
+    pub fn next_id(&self) -> Id {
+        Id(self.filled().map(|(_, v)| v.id().0).max().unwrap_or(0) + 1)
+    }
+
+    /// Puts `v` into slot `r` under a new ID and returns it.
+    pub fn insert(&mut self, r: SlotRef, mut v: T) -> Id {
+        let id = self.next_id();
+        v.set_id(id);
+        self.put(r, Some(v));
+        id
+    }
+
     fn normalise(&mut self) {
         if self.pages.is_empty() {
             self.pages.push(Page::new("main"));
         }
         for p in &mut self.pages {
             p.slots.resize_with(SLOTS, || None);
+        }
+        assign_slot_ids(&mut self.pages);
+    }
+}
+
+/// Elements from before IDs get the ID of the slot they sit in, which is what their old
+/// references read as.
+pub fn assign_slot_ids<T: Element>(pages: &mut [Page<T>]) {
+    for (p, page) in pages.iter_mut().enumerate() {
+        for (s, v) in page.slots.iter_mut().enumerate() {
+            if let Some(v) = v.as_mut().filter(|v| v.id() == Id::NONE) {
+                v.set_id(Id::from_slot(SlotRef { page: p as u16, slot: s as u8 }));
+            }
         }
     }
 }
@@ -740,9 +1047,9 @@ impl<T> Default for Book<T> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Focus {
-    pub song: SlotRef,
-    pub chain: SlotRef,
-    pub pattern: SlotRef,
+    pub song: Id,
+    pub chain: Id,
+    pub pattern: Id,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -764,12 +1071,14 @@ impl Kind {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
-    pub tempo_milli: u32,
+    /// Tempo as files from before song tempo stored it; `normalise` moves it to the songs.
+    #[serde(default, rename = "tempo_milli", skip_serializing)]
+    pub old_tempo: Option<u32>,
     pub patterns: Book<Pattern>,
     pub chains: Book<Chain>,
     pub songs: Book<Song>,
     /// The project's song sequence.
-    pub setlist: Vec<SlotRef>,
+    pub setlist: Vec<Id>,
     pub focus: Focus,
     /// The project's rig. Empty in files from before per-project routing; the engine then
     /// fills it from its routing file.
@@ -778,7 +1087,7 @@ pub struct Project {
 }
 
 impl Project {
-    /// One song, one chain, one pattern with one loop, all in slot a1 and in focus.
+    /// One song, one chain, one pattern with one loop, all in the first slot and in focus.
     pub fn new(instrument: &str) -> Self {
         let scale = Scale { root: 0, kind: ScaleKind::Major };
         let mut pattern = Pattern::new("pat1", scale);
@@ -789,17 +1098,20 @@ impl Project {
     pub fn with_pattern(pattern: Pattern, scale: Scale) -> Self {
         let a1 = SlotRef::FIRST;
         let mut p = Project {
-            tempo_milli: 120_000,
+            old_tempo: None,
             patterns: Book::new(),
             chains: Book::new(),
             songs: Book::new(),
-            setlist: vec![a1],
-            focus: Focus { song: a1, chain: a1, pattern: a1 },
+            setlist: Vec::new(),
+            focus: Focus { song: Id::NONE, chain: Id::NONE, pattern: Id::NONE },
             instruments: Vec::new(),
         };
-        p.patterns.put(a1, Some(pattern));
-        p.chains.put(a1, Some(Chain { name: "chain1".into(), entries: vec![a1] }));
-        p.songs.put(a1, Some(Song { name: "song1".into(), scale, entries: vec![a1] }));
+        let pat = p.patterns.insert(a1, pattern);
+        let chain = p.chains.insert(a1, Chain::new("chain1"));
+        p.append_block(chain, pat);
+        let song = p.songs.insert(a1, Song { entries: vec![chain], ..Song::new("song1", scale, DEFAULT_TEMPO) });
+        p.setlist.push(song);
+        p.focus = Focus { song, chain, pattern: pat };
         p
     }
 
@@ -807,16 +1119,61 @@ impl Project {
         self.songs.get(self.focus.song)
     }
 
+    /// The tempo everything plays at: the song in focus.
+    pub fn tempo_milli(&self) -> u32 {
+        self.focused_song().map_or(DEFAULT_TEMPO, |s| s.tempo_milli)
+    }
+
+    /// Swing of the chain in focus, for a pattern played alone.
+    pub fn focused_swing(&self) -> u8 {
+        self.chains.get(self.focus.chain).map_or(SWING_MIN, |c| c.swing)
+    }
+
     /// The scale everything plays in: the song in focus, or C chromatic without one.
     pub fn playing_scale(&self) -> Scale {
         self.focused_song().map(|s| s.scale).unwrap_or(Scale { root: 0, kind: ScaleKind::Chromatic })
     }
 
-    pub fn name_of(&self, kind: Kind, r: SlotRef) -> Option<&str> {
+    /// Name of the element shown in slot `r`.
+    pub fn name_at(&self, kind: Kind, r: SlotRef) -> Option<&str> {
         match kind {
-            Kind::Pattern => self.patterns.get(r).map(|v| v.name.as_str()),
-            Kind::Chain => self.chains.get(r).map(|v| v.name.as_str()),
-            Kind::Song => self.songs.get(r).map(|v| v.name.as_str()),
+            Kind::Pattern => self.patterns.at(r).map(|v| v.name.as_str()),
+            Kind::Chain => self.chains.at(r).map(|v| v.name.as_str()),
+            Kind::Song => self.songs.at(r).map(|v| v.name.as_str()),
+        }
+    }
+
+    pub fn name_of(&self, kind: Kind, id: Id) -> Option<&str> {
+        match kind {
+            Kind::Pattern => self.patterns.get(id).map(|v| v.name.as_str()),
+            Kind::Chain => self.chains.get(id).map(|v| v.name.as_str()),
+            Kind::Song => self.songs.get(id).map(|v| v.name.as_str()),
+        }
+    }
+
+    pub fn id_at(&self, kind: Kind, r: SlotRef) -> Option<Id> {
+        match kind {
+            Kind::Pattern => self.patterns.id_at(r),
+            Kind::Chain => self.chains.id_at(r),
+            Kind::Song => self.songs.id_at(r),
+        }
+    }
+
+    pub fn find(&self, kind: Kind, id: Id) -> Option<SlotRef> {
+        match kind {
+            Kind::Pattern => self.patterns.find(id),
+            Kind::Chain => self.chains.find(id),
+            Kind::Song => self.songs.find(id),
+        }
+    }
+
+    /// Whether another element of `kind` than `except` is already called `name`.
+    pub fn name_taken(&self, kind: Kind, name: &str, except: Id) -> bool {
+        let taken = |id: Id, n: &str| id != except && n == name;
+        match kind {
+            Kind::Pattern => self.patterns.filled().any(|(_, v)| taken(v.id, &v.name)),
+            Kind::Chain => self.chains.filled().any(|(_, v)| taken(v.id, &v.name)),
+            Kind::Song => self.songs.filled().any(|(_, v)| taken(v.id, &v.name)),
         }
     }
 
@@ -837,22 +1194,96 @@ impl Project {
         n.map(String::as_str).unwrap_or("")
     }
 
-    /// Everything that would break if the element in `r` went away: parents that list it,
-    /// the setlist, and the focus.
-    pub fn users(&self, kind: Kind, r: SlotRef) -> Vec<String> {
+    /// The page's name with its import folder, e.g. "demo/drums".
+    pub fn page_label(&self, kind: Kind, page: usize) -> String {
+        match kind {
+            Kind::Pattern => self.patterns.pages.get(page).map(Page::label),
+            Kind::Chain => self.chains.pages.get(page).map(Page::label),
+            Kind::Song => self.songs.pages.get(page).map(Page::label),
+        }
+        .unwrap_or_default()
+    }
+
+    pub fn page_folder(&self, kind: Kind, page: usize) -> &str {
+        let f = match kind {
+            Kind::Pattern => self.patterns.pages.get(page).map(|p| &p.folder),
+            Kind::Chain => self.chains.pages.get(page).map(|p| &p.folder),
+            Kind::Song => self.songs.pages.get(page).map(|p| &p.folder),
+        };
+        f.map(String::as_str).unwrap_or("")
+    }
+
+    /// The grid of the song in focus.
+    pub fn grid(&self) -> u8 {
+        self.focused_song().map_or(DEFAULT_GRID, |s| s.grid)
+    }
+
+    pub fn pattern_len(&self, id: Id) -> u64 {
+        self.patterns.get(id).map_or(0, |p| p.length as u64)
+    }
+
+    /// The page a pattern sits on, which is its row on chain timelines.
+    pub fn page_of(&self, id: Id) -> Option<u16> {
+        self.patterns.find(id).map(|r| r.page)
+    }
+
+    /// The pattern pages a chain uses, in page order: its rows.
+    pub fn chain_rows(&self, c: &Chain) -> Vec<u16> {
+        let mut rows: Vec<u16> = c.patterns().filter_map(|id| self.page_of(id)).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    }
+
+    fn block_end(&self, b: &Block) -> u64 {
+        b.start as u64 + self.pattern_len(b.pattern)
+    }
+
+    /// Where the chain ends: its last block's end, or a loop out after it.
+    pub fn chain_len(&self, c: &Chain) -> u64 {
+        let blocks = c.blocks.iter().map(|b| self.block_end(b)).max().unwrap_or(0);
+        let outs = c.marks.iter().filter(|m| m.kind == Marker::LoopOut).map(|m| m.step as u64).max().unwrap_or(0);
+        blocks.max(outs)
+    }
+
+    /// Places a block. A loop out sitting at the chain's end follows the end.
+    pub fn place_block(&mut self, chain: Id, pattern: Id, start: u64) {
+        let Some(c) = self.chains.get(chain) else { return };
+        let old = c.blocks.iter().map(|b| self.block_end(b)).max().unwrap_or(0);
+        let new = old.max(start + self.pattern_len(pattern));
+        let Some(c) = self.chains.get_mut(chain) else { return };
+        c.blocks.push(Block { pattern, start: start as u32 });
+        if new > old {
+            for m in c.marks.iter_mut().filter(|m| m.kind == Marker::LoopOut && m.step as u64 == old) {
+                m.step = new as u32;
+            }
+        }
+    }
+
+    /// Snap to last: after the last block on the pattern's own row.
+    pub fn append_block(&mut self, chain: Id, pattern: Id) {
+        let row = self.page_of(pattern);
+        let Some(c) = self.chains.get(chain) else { return };
+        let start = c.blocks.iter().filter(|b| self.page_of(b.pattern) == row).map(|b| self.block_end(b)).max().unwrap_or(0);
+        self.place_block(chain, pattern, start);
+    }
+
+    /// Everything that would break if the element `r` went away: parents that list it, the
+    /// setlist, and the focus.
+    pub fn users(&self, kind: Kind, r: Id) -> Vec<String> {
         let mut u = Vec::new();
         match kind {
             Kind::Pattern => {
-                for (cr, c) in self.chains.filled() {
-                    if c.entries.contains(&r) {
-                        u.push(format!("chain {cr} {}", c.name));
+                for (_, c) in self.chains.filled() {
+                    if c.patterns().any(|p| p == r) {
+                        u.push(format!("chain {}", c.name));
                     }
                 }
             }
             Kind::Chain => {
-                for (sr, s) in self.songs.filled() {
+                for (_, s) in self.songs.filled() {
                     if s.entries.contains(&r) {
-                        u.push(format!("song {sr} {}", s.name));
+                        u.push(format!("song {}", s.name));
                     }
                 }
             }
@@ -877,11 +1308,10 @@ impl Project {
     pub fn page_users(&self, kind: Kind, page: u16) -> Vec<String> {
         let mut u = Vec::new();
         for slot in 0..SLOTS as u8 {
-            let r = SlotRef { page, slot };
-            if self.name_of(kind, r).is_some() {
-                for x in self.users(kind, r) {
-                    u.push(format!("{r}: {x}"));
-                }
+            let Some(id) = self.id_at(kind, SlotRef { page, slot }) else { continue };
+            let name = self.name_of(kind, id).unwrap_or("");
+            for x in self.users(kind, id) {
+                u.push(format!("{name}: {x}"));
             }
         }
         u
@@ -908,16 +1338,70 @@ impl Project {
         }
     }
 
-    /// Pattern slots of a song in play order.
-    pub fn song_playlist(&self, song: SlotRef, out: &mut Vec<SlotRef>) {
-        out.clear();
-        if let Some(s) = self.songs.get(song) {
-            for c in &s.entries {
-                if let Some(chain) = self.chains.get(*c) {
-                    out.extend(chain.entries.iter().copied().filter(|p| self.patterns.get(*p).is_some()));
+    /// Adds one chain to a timeline at song step `at`; returns its length.
+    fn add_chain(&self, chain: Id, at: u64, t: &mut Timeline) -> u64 {
+        let Some(c) = self.chains.get(chain) else { return 0 };
+        let len = self.chain_len(c);
+        if len == 0 {
+            return 0;
+        }
+        let rows = self.chain_rows(c);
+        for b in &c.blocks {
+            let Some(row) = self.page_of(b.pattern).and_then(|p| rows.iter().position(|r| *r == p)) else { continue };
+            if row >= MAX_ROWS {
+                continue;
+            }
+            let insts = self.patterns.get(b.pattern).map_or(0, |p| {
+                p.loops.iter().filter_map(|l| self.instrument_index(&l.dest)).filter(|i| *i < 64).fold(0u64, |m, i| m | 1 << i)
+            });
+            let start = at + b.start as u64;
+            t.placed.push(Placed { pattern: b.pattern, start, end: start + self.pattern_len(b.pattern), row: row as u8, swing: c.swing, insts });
+        }
+        // Each loop out pairs with the nearest unused loop in before it; an empty loop is
+        // ignored.
+        let mut marks: Vec<Mark> = c.marks.clone();
+        marks.sort_by_key(|m| m.step);
+        let mut open: Option<u64> = None;
+        for m in marks {
+            let step = m.step as u64;
+            match m.kind {
+                Marker::LoopIn => open = Some(step),
+                Marker::LoopOut => {
+                    if let Some(from) = open.take().filter(|f| *f < step) {
+                        t.jumps.push((at + step, at + from));
+                    }
                 }
+                Marker::Cue => t.cues.push(at + step),
             }
         }
+        t.parts.push(Part { chain, start: at, len });
+        len
+    }
+
+    /// The song's chains one after another.
+    pub fn song_timeline(&self, song: Id, t: &mut Timeline) {
+        *t = Timeline { grid: self.songs.get(song).map_or(DEFAULT_GRID, |s| s.grid) as u64, ..Timeline::default() };
+        let Some(s) = self.songs.get(song) else { return };
+        let mut at = 0;
+        for c in &s.entries {
+            at += self.add_chain(*c, at, t);
+        }
+        t.len = at;
+    }
+
+    /// One pattern on repeat, with the swing of the chain in focus.
+    pub fn pattern_timeline(&self, pattern: Id, t: &mut Timeline) {
+        *t = Timeline { grid: self.grid() as u64, repeat: true, ..Timeline::default() };
+        let len = self.pattern_len(pattern);
+        if len == 0 {
+            return;
+        }
+        let insts = self.patterns.get(pattern).map_or(0, |p| {
+            p.loops.iter().filter_map(|l| self.instrument_index(&l.dest)).filter(|i| *i < 64).fold(0u64, |m, i| m | 1 << i)
+        });
+        t.placed.push(Placed { pattern, start: 0, end: len, row: 0, swing: self.focused_swing(), insts });
+        t.parts.push(Part { chain: Id::NONE, start: 0, len });
+        t.len = len;
     }
 
     /// Repairs files written by other versions: page sizes, step counts, lengths.
@@ -925,10 +1409,40 @@ impl Project {
         self.patterns.normalise();
         self.chains.normalise();
         self.songs.normalise();
+        let tempo = self.old_tempo.take().unwrap_or(DEFAULT_TEMPO);
+        for s in self.songs.pages.iter_mut().flat_map(|p| p.slots.iter_mut().flatten()) {
+            if s.tempo_milli == 0 {
+                s.tempo_milli = tempo;
+            }
+            s.tempo_milli = s.tempo_milli.clamp(TEMPO_MIN, TEMPO_MAX);
+        }
+        for s in self.songs.pages.iter_mut().flat_map(|p| p.slots.iter_mut().flatten()) {
+            s.grid = s.grid.clamp(1, STEPS as u8);
+        }
+        // Chain lists from before timelines: patterns end to end, markers where they stood.
+        let lens: Vec<(Id, u32)> = self.patterns.filled().map(|(_, p)| (p.id, p.length.clamp(1, STEPS as u8) as u32)).collect();
+        for c in self.chains.pages.iter_mut().flat_map(|p| p.slots.iter_mut().flatten()) {
+            c.swing = c.swing.clamp(SWING_MIN, SWING_MAX);
+            let mut at = 0;
+            for e in std::mem::take(&mut c.old_entries) {
+                match e {
+                    ChainItem::Pattern(id) => {
+                        let Some((_, len)) = lens.iter().find(|(p, _)| *p == id) else { continue };
+                        c.blocks.push(Block { pattern: id, start: at });
+                        at += len;
+                    }
+                    ChainItem::Marker(kind) => c.marks.push(Mark { step: at, kind }),
+                }
+            }
+        }
         for page in &mut self.patterns.pages {
             for p in page.slots.iter_mut().flatten() {
                 p.length = p.length.clamp(1, STEPS as u8);
-                p.swing = p.swing.clamp(SWING_MIN, SWING_MAX);
+                // Straight swing in older files becomes "follows the chain".
+                if let Some(old) = p.old_swing.take() {
+                    p.swing = (old != SWING_MIN).then_some(old);
+                }
+                p.swing = p.swing.map(|s| s.clamp(SWING_MIN, SWING_MAX));
                 p.loops.truncate(MAX_LOOPS);
                 let groups = p.groups.len();
                 for l in &mut p.loops {
@@ -936,6 +1450,53 @@ impl Project {
                     l.group = l.group.filter(|g| (*g as usize) < groups);
                 }
             }
+        }
+    }
+}
+
+/// A Euclidean rhythm: `pulses` hits spread as evenly as possible over `steps`, shifted
+/// later by `rotation` steps. Repeated across a loop, cut at the loop's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Euclid {
+    pub steps: u8,
+    pub pulses: u8,
+    pub rotation: u8,
+}
+
+impl Euclid {
+    /// The figure over `steps` (Bjorklund's algorithm, as in Toussaint's Euclidean rhythms:
+    /// 3 of 8 is x..x..x., 5 of 8 is x.xx.xx.), shifted later by `rotation`.
+    pub fn figure(&self) -> Vec<bool> {
+        let n = self.steps.clamp(1, STEPS as u8) as usize;
+        let k = (self.pulses as usize).min(n);
+        let mut a: Vec<Vec<bool>> = vec![vec![true]; k];
+        let mut b: Vec<Vec<bool>> = vec![vec![false]; n - k];
+        // Pair the hit groups with the rest groups until one rest group or none is left;
+        // every round shortens b, so at most n rounds.
+        while b.len() > 1 && !a.is_empty() {
+            let m = a.len().min(b.len());
+            let rest = if a.len() > m { a.split_off(m) } else { b.split_off(m) };
+            for (x, y) in a.iter_mut().zip(b.drain(..)) {
+                x.extend(y);
+            }
+            b = rest;
+        }
+        let base: Vec<bool> = a.into_iter().chain(b).flatten().collect();
+        let r = self.rotation as usize % n;
+        (0..n).map(|i| base[(i + n - r) % n]).collect()
+    }
+
+    /// Whether step `i` of the loop is a hit: the figure repeats from step 1.
+    pub fn hit(&self, i: usize) -> bool {
+        let f = self.figure();
+        f[i % f.len()]
+    }
+
+    /// Writes the figure into the On lane over the loop's length: hits on, the rest off.
+    pub fn write(&self, l: &mut Loop) {
+        let f = self.figure();
+        for s in 0..(l.length as usize).min(STEPS) {
+            l.on.set(s, Cell::Lock(f[s % f.len()] as i16));
         }
     }
 }

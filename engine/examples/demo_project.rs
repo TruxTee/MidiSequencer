@@ -1,7 +1,7 @@
 //! Writes an example project as a state file: drums with the Sub Analog Drums map, a mono
-//! bass and a poly lead, four patterns in A minor and a chain that plays them.
+//! bass and a poly lead, four patterns in A minor and a chain: the intro once, then a loop.
 //! Usage: cargo run --example demo_project -- OUT.json
-use seq_engine::model::{Cell, Chain, DrumSound, Group, Instrument, Lane, Loop, Pattern, Project, Scale, ScaleKind, SlotRef, Song};
+use seq_engine::model::{Cell, Chain, DrumSound, Group, Instrument, Lane, Loop, Mark, Marker, Pattern, Project, Scale, ScaleKind, SlotRef, Song};
 use seq_engine::state::{save_atomic, State};
 
 const SCALE: Scale = Scale { root: 9, kind: ScaleKind::Minor };
@@ -56,10 +56,11 @@ fn line(name: &str, dest: &str, notes: &[(usize, i16, i16)], gate: i16, velocity
     l
 }
 
-fn pattern(name: &str, swing: u8, loops: Vec<Loop>) -> Pattern {
+/// `swing` None follows the chain's swing.
+fn pattern(name: &str, swing: Option<u8>, loops: Vec<Loop>) -> Pattern {
     let mut p = Pattern::new(name, SCALE);
     p.swing = swing;
-    p.groups.push(Group { name: "drums".into() });
+    p.groups.push(Group::new("drums"));
     p.loops = loops;
     p
 }
@@ -82,7 +83,7 @@ fn main() {
     ohh.choke = Some(1);
     let intro = pattern(
         "intro",
-        50,
+        Some(50),
         vec![voice("kick", &four, 110), voice("chh", &eighths_off(), 70), line("bass", "bass", &[(0, 1, -2), (8, 1, -2)], 30, 100)],
     );
     let groove_drums = || {
@@ -95,15 +96,15 @@ fn main() {
     };
     let mut groove = groove_drums();
     groove.push(line("bass", "bass", &groove_bass, 5, 105));
-    let groove = pattern("groove", 56, groove);
+    let groove = pattern("groove", None, groove);
     let mut lead = groove_drums();
     lead.push(line("bass", "bass", &groove_bass, 5, 105));
     lead.push(line("lead", "lead", &melody, 5, 96));
     lead.push(line("lead hi", "lead", &thirds, 5, 80));
-    let lead = pattern("lead", 56, lead);
+    let lead = pattern("lead", None, lead);
     let brk = pattern(
         "break",
-        56,
+        None,
         vec![
             voice("kick", &[0, 10], 110),
             voice("rim", &[4, 12], 90),
@@ -118,14 +119,22 @@ fn main() {
     );
 
     let mut project = Project::with_pattern(intro, SCALE);
-    project.tempo_milli = 122_000;
     let slot = |n: u8| SlotRef { page: 0, slot: n };
-    project.patterns.put(slot(1), Some(groove));
-    project.patterns.put(slot(2), Some(lead));
-    project.patterns.put(slot(3), Some(brk));
-    let order = [0, 1, 1, 2, 2, 3, 2, 2];
-    project.chains.put(slot(0), Some(Chain { name: "demo".into(), entries: order.iter().map(|n| slot(*n)).collect() }));
-    project.songs.put(slot(0), Some(Song { name: "demo".into(), scale: SCALE, entries: vec![slot(0)] }));
+    let f = project.focus;
+    let [intro, groove, lead, brk] = [f.pattern, project.patterns.insert(slot(1), groove), project.patterns.insert(slot(2), lead), project.patterns.insert(slot(3), brk)];
+    // The chain and song replace the ones `with_pattern` made, keeping their IDs (in focus).
+    // The intro plays once; the rest loops until Space. The intro plays straight; the
+    // patterns after it follow the chain's swing.
+    let chain = Chain { id: f.chain, swing: 56, marks: Vec::new(), ..Chain::new("demo") };
+    project.chains.put(slot(0), Some(chain));
+    for p in [intro, groove, groove, lead, lead, brk, lead, lead] {
+        project.append_block(f.chain, p);
+    }
+    let intro_len = project.pattern_len(intro) as u32;
+    let end = project.chain_len(project.chains.get(f.chain).unwrap()) as u32;
+    let c = project.chains.get_mut(f.chain).unwrap();
+    c.marks = vec![Mark { step: intro_len, kind: Marker::LoopIn }, Mark { step: end, kind: Marker::LoopOut }];
+    project.songs.put(slot(0), Some(Song { id: f.song, entries: vec![f.chain], ..Song::new("demo", SCALE, 122_000) }));
     let mut drums = Instrument::new("drums", "Laptop", 10);
     drums.drums = DRUMS.iter().map(|(n, k)| DrumSound { name: n.to_string(), note: *k }).collect();
     project.instruments = vec![drums, Instrument::new("bass", "Laptop", 2), Instrument::new("lead", "Laptop", 3)];

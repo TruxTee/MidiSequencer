@@ -10,6 +10,8 @@ enum State {
     Esc,
     /// Inside "ESC [": parameter bytes so far.
     Csi(Vec<u8>),
+    /// Inside a UTF-8 sequence: the bytes so far and how many it has in all.
+    Utf8([u8; 4], usize, usize),
 }
 
 pub struct Term {
@@ -39,10 +41,27 @@ impl Term {
                 State::Text => match b {
                     0x1b => self.state = State::Esc,
                     0x20..=0x7e => self.put(b as char),
-                    // The engine sends ASCII only; anything else shows as one '?'.
-                    0xc0..=0xff => self.put('?'),
+                    0xc0..=0xf7 => {
+                        let len = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 };
+                        self.state = State::Utf8([b, 0, 0, 0], 1, len);
+                    }
                     _ => {}
                 },
+                State::Utf8(mut buf, n, len) => {
+                    if b & 0xc0 != 0x80 {
+                        // A broken sequence shows as one '?'; the byte starts anew.
+                        self.put('?');
+                        self.feed(&[b]);
+                        continue;
+                    }
+                    buf[n] = b;
+                    if n + 1 < len {
+                        self.state = State::Utf8(buf, n + 1, len);
+                    } else {
+                        let ch = std::str::from_utf8(&buf[..len]).ok().and_then(|t| t.chars().next());
+                        self.put(ch.unwrap_or('?'));
+                    }
+                }
                 State::Esc => {
                     if b == b'[' {
                         self.state = State::Csi(Vec::new());

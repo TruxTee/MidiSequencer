@@ -188,3 +188,37 @@ impl Profile {
         Ok(())
     }
 }
+
+/// What the controller was last sent, per CC and for the tempo (pitch bend). Feedback goes out
+/// only where it differs, so the engine can recompute all of it every frame.
+pub struct Mirror {
+    last: [Option<[u8; 3]>; 129],
+}
+
+impl Default for Mirror {
+    fn default() -> Self {
+        Mirror { last: [None; 129] }
+    }
+}
+
+impl Mirror {
+    /// True when the message changes what the controller shows.
+    pub fn differs(&self, msg: [u8; 3]) -> bool {
+        self.last[Self::slot(msg)] != Some(msg)
+    }
+
+    /// Records a message the controller received. A failed send is not recorded, so the
+    /// controller's state stays known to differ.
+    pub fn sent(&mut self, msg: [u8; 3]) {
+        self.last[Self::slot(msg)] = Some(msg);
+    }
+
+    fn slot(msg: [u8; 3]) -> usize {
+        if msg[0] & 0xF0 == 0xE0 { 128 } else { (msg[1] & 0x7F) as usize }
+    }
+
+    /// After a reconnect the controller's state is unknown: the next refresh sends everything.
+    pub fn forget(&mut self) {
+        self.last = [None; 129];
+    }
+}

@@ -1,15 +1,15 @@
 //! Step parameters and their global preset lists. A preset is what a step key writes.
 
-use crate::model::{note_name, parse_note, PitchRamp, VelRamp, MAX_GATE_TICKS, MAX_HITS};
+use crate::model::{PitchRamp, VelRamp, MAX_GATE_TICKS, MAX_HITS};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Param {
     On,
-    Pitch,
+    /// Scale degree, or a sound of the instrument's drum map.
+    Note,
     Velocity,
     Length,
-    Drum,
     Cc,
     /// System events; the choices come from the loop's modulators.
     Event,
@@ -18,14 +18,13 @@ pub enum Param {
 
 impl Param {
     /// In F-key order: F1 is On.
-    pub const ALL: [Param; 8] =
-        [Param::On, Param::Pitch, Param::Velocity, Param::Length, Param::Drum, Param::Cc, Param::Event, Param::Ratchet];
+    pub const ALL: [Param; 7] = [Param::On, Param::Note, Param::Velocity, Param::Length, Param::Cc, Param::Event, Param::Ratchet];
 
     /// Additional dimensions beside the primary value. One: Home and End step it down and up.
     /// Two: Home cycles the first, End the second.
     pub fn dims(self) -> &'static [Dim] {
         match self {
-            Param::Pitch => &[Dim::Octave],
+            Param::Note => &[Dim::Octave],
             Param::Cc => &[Dim::CcMode],
             Param::Ratchet => &[Dim::VelRamp, Dim::PitchRamp],
             _ => &[],
@@ -39,10 +38,9 @@ impl Param {
     pub fn label(self) -> &'static str {
         match self {
             Param::On => "On",
-            Param::Pitch => "Pitch",
+            Param::Note => "Note",
             Param::Velocity => "Vel",
             Param::Length => "Len",
-            Param::Drum => "Drum",
             Param::Cc => "CC",
             Param::Event => "Evt",
             Param::Ratchet => "Rtch",
@@ -131,12 +129,11 @@ pub enum Value {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Presets {
-    /// Scale degrees. (On has no presets: a step key toggles it.)
+    /// Scale degrees for the Note parameter. (On has no presets: a step key toggles it.)
     pub pitch: Vec<i16>,
     pub velocity: Vec<i16>,
     /// Ticks, 6 per step.
     pub length: Vec<i16>,
-    pub drum: Vec<i16>,
     pub cc: Vec<(u8, i16)>,
     /// Hits per step.
     pub ratchet: Vec<i16>,
@@ -152,7 +149,6 @@ impl Default for Presets {
             pitch: vec![1, 3, 5],
             velocity: vec![100, 127, 80, 50],
             length: vec![3, 1, 6, 12, 24],
-            drum: vec![36, 38, 42, 46],
             cc: vec![(74, 0), (74, 64), (74, 127)],
             ratchet: vec![1, 2, 3, 4, 6, 8],
             selected: vec![0; Param::ALL.len()],
@@ -164,6 +160,10 @@ impl Default for Presets {
 impl Presets {
     /// Files from other versions may have fewer parameters or dimensions.
     pub fn normalise(&mut self) {
+        // Files from before the Note parameter had 8 parameters, with Drum fifth.
+        if self.selected.len() == 8 {
+            self.selected.remove(4);
+        }
         self.selected.resize(Param::ALL.len(), 0);
         self.dims.resize(Dim::ALL.len(), 0);
         for d in Dim::ALL {
@@ -198,10 +198,9 @@ impl Presets {
         match p {
             Param::On | Param::Event => 0,
             Param::Ratchet => self.ratchet.len(),
-            Param::Pitch => self.pitch.len(),
+            Param::Note => self.pitch.len(),
             Param::Velocity => self.velocity.len(),
             Param::Length => self.length.len(),
-            Param::Drum => self.drum.len(),
             Param::Cc => self.cc.len(),
         }
     }
@@ -211,10 +210,9 @@ impl Presets {
         match p {
             Param::On | Param::Event => None,
             Param::Ratchet => single(&self.ratchet),
-            Param::Pitch => single(&self.pitch),
+            Param::Note => single(&self.pitch),
             Param::Velocity => single(&self.velocity),
             Param::Length => single(&self.length),
-            Param::Drum => single(&self.drum),
             Param::Cc => self.cc.get(i).map(|(cc, value)| Value::Cc { cc: *cc, value: *value }),
         }
     }
@@ -237,10 +235,9 @@ impl Presets {
             (_, Value::Single(x)) => match p {
                 Param::On | Param::Event => return,
                 Param::Ratchet => self.ratchet.push(x),
-                Param::Pitch => self.pitch.push(x),
+                Param::Note => self.pitch.push(x),
                 Param::Velocity => self.velocity.push(x),
                 Param::Length => self.length.push(x),
-                Param::Drum => self.drum.push(x),
                 Param::Cc => return,
             },
             _ => return,
@@ -257,10 +254,9 @@ impl Presets {
         match p {
             Param::On | Param::Event => return,
             Param::Ratchet => drop(self.ratchet.remove(i)),
-            Param::Pitch => drop(self.pitch.remove(i)),
+            Param::Note => drop(self.pitch.remove(i)),
             Param::Velocity => drop(self.velocity.remove(i)),
             Param::Length => drop(self.length.remove(i)),
-            Param::Drum => drop(self.drum.remove(i)),
             Param::Cc => drop(self.cc.remove(i)),
         }
         self.selected[p.index()] = i.min(self.len(p).saturating_sub(1));
@@ -278,7 +274,6 @@ impl Presets {
 pub fn value_label(p: Param, v: Value) -> String {
     match (p, v) {
         (Param::On, Value::Single(x)) => if x != 0 { "on" } else { "off" }.into(),
-        (Param::Drum, Value::Single(x)) => if x < 0 { "-".into() } else { note_name(x as i32) },
         (Param::Ratchet, Value::Single(x)) => format!("x{x}"),
         (_, Value::Single(x)) => x.to_string(),
         (_, Value::Cc { cc, value }) => format!("{cc}:{value}"),
@@ -298,10 +293,9 @@ pub fn parse(p: Param, text: &str, degrees: usize) -> Result<Value, String> {
         Param::On => Err("On has no values: step keys toggle".into()),
         Param::Event => Err("events come from the loop's modulators".into()),
         Param::Ratchet => num(1, MAX_HITS),
-        Param::Pitch => num(1, degrees as i16).map_err(|_| format!("home scale has degrees 1..{degrees}")),
+        Param::Note => num(1, degrees as i16).map_err(|_| format!("home scale has degrees 1..{degrees}")),
         Param::Velocity => num(1, 127),
         Param::Length => num(1, MAX_GATE_TICKS),
-        Param::Drum => parse_note(&t).map(|n| Value::Single(n as i16)).ok_or_else(|| "enter a note (d2) or 0..127".into()),
         Param::Cc => {
             let mut it = t.split_whitespace();
             let (Some(a), Some(b), None) = (it.next(), it.next(), it.next()) else {

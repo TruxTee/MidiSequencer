@@ -1,5 +1,6 @@
 //! A fixed text grid in 16 colours, sent as ANSI escape codes. Only cells that changed since
-//! the last frame are sent. ASCII only, so any console font can show it.
+//! the last frame are sent. ASCII plus the declared `EXTRA` characters, all of which the Pi's
+//! console font (Uni2 Terminus) has.
 
 /// The panel: 1024 x 768 in 12 x 24 cells is 85 x 32. The first column stays blank as a
 /// margin; the UI draws on the W columns right of it.
@@ -7,6 +8,14 @@ pub const COLS: usize = 85;
 pub const MARGIN: usize = 1;
 pub const W: usize = COLS - MARGIN;
 pub const H: usize = 32;
+
+/// Characters beyond ASCII the screen may show: frames, blocks, arrows, symbols, accents.
+/// Checked against the Pi console font's glyph table on 2026-12-11.
+pub const EXTRA: &str = "─│┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬█░▒■←↑→↓↔↕▲▼•·°±×÷√∞≈≠≤≥…äöüßéèñ";
+
+pub fn shown(ch: char) -> bool {
+    (ch.is_ascii() && !ch.is_ascii_control()) || EXTRA.contains(ch)
+}
 
 pub const BLACK: u8 = 0;
 pub const RED: u8 = 1;
@@ -55,9 +64,23 @@ impl Screen {
             if x + i >= W {
                 break;
             }
-            let ch = if ch.is_ascii() && !ch.is_ascii_control() { ch } else { '?' };
+            let ch = if shown(ch) { ch } else { '?' };
             self.cells[y * W + x + i] = Cell { ch, fg, bg };
         }
+    }
+
+    /// A single-line frame with `title` in its top edge; the inside is cleared.
+    pub fn frame(&mut self, x: usize, y: usize, w: usize, h: usize, title: &str, fg: u8, bg: u8) {
+        if w < 2 || h < 2 {
+            return;
+        }
+        let label = if title.is_empty() { String::new() } else { format!("─ {title} ") };
+        let top: String = label.chars().chain(std::iter::repeat('─')).take(w - 2).collect();
+        self.text(x, y, &format!("┌{top}┐"), fg, bg);
+        for r in y + 1..y + h - 1 {
+            self.text(x, r, &format!("│{}│", " ".repeat(w - 2)), fg, bg);
+        }
+        self.text(x, y + h - 1, &format!("└{}┘", "─".repeat(w - 2)), fg, bg);
     }
 
     /// Paints a run of cells' colours without changing their text.

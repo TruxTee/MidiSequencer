@@ -1,7 +1,7 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 1.13
-**Stage:** Build, opened by the owner on 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules). Earlier: discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
+**Version:** 1.62
+**Stage:** Build, opened by the owner on 2026-12-13 (Milestone 7: chain timelines, song grid, import folders; built and deployed 2026-12-13, owner checks pending). Earlier: build 2026-12-13 (Milestone 6: hidden IDs, Euclidean editing, adding by browsing; built and deployed 2026-12-13, owner checks pending). Earlier: discussion 2026-12-13, build 2026-12-11 (Milestone 5: inbox items of 2026-12-11 and chain swing, cue marker, key map cleanup, free grid cursor; built and deployed 2026-12-11, owner checks pending). Earlier: discussion 2026-12-11, build 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules, then Notes, loop markers, feedback fix), discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
 
@@ -37,6 +37,10 @@ A home-built MIDI step sequencer running on a Raspberry Pi.
 
 ## 2. Open questions
 - Confirm "DCA" means DAC for CV output.
+
+## 2a. Inbox (owner, unsorted)
+Ideas as the owner drops them, in arrival order, recorded as said. Each is discussed one at a
+time and then moved into section 3 or the Notes.
 
 ## 3. Intent beyond the BCR32 sequencer
 The feature set is open-ended on purpose. Finding the workflow is a long creative process.
@@ -309,6 +313,96 @@ Known directions:
   - Development runs the engine on the Pi. The laptop drives it through a small remote client
     in one window: it sends key presses and releases to the Pi and shows the screen the Pi
     sends back, over one network connection. The engine treats remote and local keys alike.
+- Modulation matrix (direction 2026-12-13, not scheduled; owner: "maybe at some point"):
+  - A creative tool. Pretty much every value in lanes (MIDI and system) can modulate any other.
+  - A real matrix: sources x destinations, an amount of -1 .. 1 per crossing.
+  - Automatic range adaptation: the amount scales to each destination's own range.
+  - Instant modulation: a value takes effect on the same step.
+  - Feedback protection: setting a crossing away from zero follows the cables from its
+    destination. If that reaches its source, the crossing would close a loop and is refused,
+    with the loop shown (e.g. "loop: B -> C -> A"). The diagonal is always blocked. The check
+    runs only on edits and visits each value at most once.
+  - Without loops the values form a fixed order (each after all its sources), rebuilt only when
+    the matrix changes. Playback walks that list.
+  - A feedback mode (one-step delay, tape-echo style loops) may come later.
+- Euclidean editing in the step editor (agreed 2026-12-13, not scheduled):
+  - F8 opens Euclid mode. The settings area shows three fields: Steps,
+    Pulses, Rotation. Tab moves between them.
+  - The step keys work as a number pad: key n sets the current field to n. Rotation: key 1 is
+    no shift, key n shifts by n - 1.
+  - Each press redraws the grid at once; lit keys show where the pulses land.
+  - Return writes the result into the On lane (pulse steps On, all other steps Off). Esc
+    discards it. Other lanes are untouched.
+  - Steps is the length of the Euclid figure only. The figure is written repeated across the
+    loop; the loop length stays a separate loop setting. If the loop length is not a multiple
+    of Steps, the last figure is cut at the loop end (e.g. 5 + 5 + 5 + 1 in 16 steps).
+- Element references and names (agreed 2026-12-13, not scheduled):
+  - All elements are named, so grid names (e.g. a2, b4) are not needed. Pages need not be
+    grids; technically lists would do. The owner likes the grid view, so it may stay as a view.
+  - References use hidden IDs: each element gets an internal number the user never sees.
+    Chains, songs and other parents point to children by ID, not by grid position.
+  - Names are labels only. Renaming touches no reference; an import brings new IDs and never
+    clashes.
+  - Duplicate names are allowed. Entering a name that already exists in the project flashes a
+    warning on the message line.
+- Chains as song parts (agreed 2026-12-13): chains are the element that mainly serves to
+  build the musical parts of a song (intro, verse, chorus, phrase 1, breakdown, outro). Intent
+  only: no part type and no new level; the name says what the part is. Parallel patterns in
+  chains (Inbox) are what make chains work as parts.
+
+- Parallel patterns in chains (agreed 2026-12-13, not scheduled; owner's words first):
+  patterns can be placed in chains in parallel, e.g. a pattern that holds only bass
+  and a pattern that holds drums. By default patterns sit on a regular grid, but they can be
+  placed off grid too. Both workflows stay: all loops in one pattern (likely used most often)
+  and the more advanced parallel patterns. If two instruments collide in parallel patterns, the
+  last added has precedence, per instrument: the earlier pattern's loops for that instrument
+  go silent while the later one plays.
+  Discussion 2026-12-13 (in progress): the chain becomes a timeline. Page categories lead to
+  tracks on it (rows). A song attribute "pattern grid", default 16 steps; it is also the
+  default in pattern and loop editing and can be changed per element. Appending a pattern to
+  a chain: the user picks the pattern and an append mode: snap to last, snap to grid, pause n
+  steps, snap to grid plus offset, snap end to grid.
+  Agreed: the append mode is applied once, when appending, with the grid of the song in focus.
+  The chain stores each placed pattern's absolute start step, so a chain plays the same in
+  every song.
+  Agreed: a placed pattern lands on the row of the page it comes from; the chain shows one row
+  per page in use. On one row one block plays at a time: a block starting cuts the one before.
+  Agreed: collisions across rows go by time. When patterns on different rows send to the same
+  instrument at the same moment, the one that started most recently plays; the others' loops
+  for that instrument are silent until it ends. This replaces "last added".
+  Agreed: markers (loop in, loop out, cue) become step positions on the timeline. Several loop
+  pairs per chain still work. A block that spans a loop in plays from its middle after the
+  jump.
+  Workflow principle (owner): the flow leads to grid and pattern work, to keep the sequencer
+  feel. Flexible placement and transport stay possible, but detailed adjustments sit one level
+  deeper in the workflow.
+  Agreed chain screen: the top level is the grid (rows = pages, one column = one grid unit,
+  cursor by cell, blocks named across their cells, append/delete/move in whole cells, markers
+  on cell lines). Append modes there: snap to last, snap to grid. One level deeper, in a
+  selected block's settings (F12): exact start step, offset from the grid line, snap end to
+  grid, pause n steps, markers off the grid lines. A block off the grid shows marked (e.g. ~).
+  Agreed: a new pattern and a new loop get the length of the song grid in focus (default 16);
+  both can be changed per element. Changing the song grid later leaves existing patterns and
+  loops as they are.
+- (empty)
+  Agreed: the pause is counted in steps.
+- Named pages as categories (agreed 2026-12-13, not scheduled): a page does not only organize
+  elements, it links them logically, e.g. the entries of the drum patterns page are all
+  "drum patterns". Covered by page names and rows from pages on the chain timeline; a
+  category carries nothing more (no default instrument).
+- Library with children (agreed 2026-12-13, not scheduled; owner's words first): a project
+  holds the full tree of elements. An element saved to the library is saved with all its
+  children; an element loaded brings in all its children. Its pages are added to the
+  project's pages, marked imported. Saving and loading with children already works (Milestone
+  2 library, new IDs since Milestone 6).
+  Agreed: each import gets a folder named after what was opened, with its pages inside
+  (e.g. "demo / drums", "demo / bass"). A second import of the same name gets its own folder
+  ("demo 2"), so imports never mix with the project's own pages or with each other. The
+  project's own pages stay at the top level. Timeline rows of imported pages read
+  "demo/drums". The manager's page line and the add browser gain the folder level.
+- General direction (owner, 2026-12-13): the sequencer may become powerful and feature-heavy,
+  but the main workflow stays lean, creative and simple. Detail goes one level deeper. The
+  balance between the two is decided carefully, case by case.
 
 Consequence: the core must make new ideas cheap to try. Extensibility is a first-class requirement.
 
@@ -577,6 +671,260 @@ the `^` / Esc / Tab rules (all from section 3).
   previous project is kept as /data/seq/state.before-demo.json.
 - Verified: 72 tests (drum map choices, names, fallback to note presets). On the Pi: the
   project loaded and all three instruments opened the Laptop port. Not verified: the sound.
+- Chain list editing (built 2026-12-10, from the Notes): on the chain screen F1 Add inserts
+  a pattern slot after the cursor (typed: b1, or 2.b1 for page 2), F2 Up and F3 Down move
+  the entry, F4 Rpt repeats it; Del removes it as before. Verified by a test.
+- Pi console (built 2026-12-10, from the Notes): 12 x 24 Terminus in
+  /etc/default/console-setup, getty masked on tty1, engine started with `--tty /dev/tty1
+  --keyboard auto` and the tty group. Root files now go through pi/root-install.sh (both
+  overlay layers, read-only remount retried for up to two minutes). Verified on the Pi: engine
+  active, tty1 opened, getty masked, card root back to read-only. Not verified: the picture
+  (no monitor yet; the console is 80 x 30 without one), a keyboard (none plugged in; the
+  engine looks for one only at start).
+- Loop markers (decided and built 2026-12-10): chain entries are patterns or markers (loop in,
+  loop out). Playback reaching a loop out goes back to the first pattern after the loop in
+  before it and repeats until Space stops it; a loop with no pattern, or a loop out with no
+  loop in, is ignored. A new chain gets loop in before and loop out after its patterns;
+  appending a pattern (manager F4) puts it inside a closing loop out. Chain screen: F5 LpIn,
+  F6 LpOt insert after the cursor; markers move, repeat and delete like entries. Files from
+  before load unchanged (their chains have no markers and play once). The example project
+  now plays its intro once and loops the rest (the copy on the Pi is the older one).
+  Verified: 74 tests (loop playback, ignored markers, library copies keep markers, screen
+  keys); on the Pi the saved project loaded. Not verified: looping by ear.
+- Controller feedback fix (2026-12-10): the step LEDs and rings were resent only on a view
+  change or reconnect, so a voice picked inside the group view (or a keyboard edit) left the
+  PCR32 showing the previous loop. Now the engine recomputes the feedback every frame and
+  sends only changes (`control::Mirror`, reset on reconnect). Verified: tests for the mirror
+  and for the LEDs following the selected voice. Not verified: the PCR32 itself (its session
+  had not reconnected after the deploy).
+  - Follow-up: the PCR32 app showed only part of a hats loop. Found: midir opens the ALSA
+    sequencer non-blocking, so a send the receiver cannot take fails, and the engine ignored
+    the error while the mirror recorded the message as sent. Now the mirror records only
+    delivered messages. Whether refused sends cause the missing LEDs is being measured from
+    outside the engine (feedback dump on the Pi).
+
+## 6c. Milestone 5: editing cleanup, live mixing, chain swing (approved 2026-12-11)
+Scope (from the 2026-12-11 inbox and the Notes):
+1. One Note parameter replaces Pitch and Drum. Its form comes from the instrument: a drum map
+   offers the named sounds, otherwise scale degrees and octaves. Editor F-keys: F1 On, F2 Note,
+   F3 Vel, F4 Len, F5 CC, F6 Evt, F7 Rtch. Saved presets and selections migrate on load.
+2. Writing a note switches the step on; switching off keeps the note. Vel, Len and CC values
+   do not switch steps on.
+3. Step focus: the last hit pad follows preset cycling and Home/End live. Marked on screen and
+   controller. Switching the parameter writes nothing. Ends on another pad, Esc, leaving the
+   editor, or switching loop or voice. No timeout.
+4. Settings boxes: F12 Set opens a framed box with the settings of the element shown. Up/Down
+   pick a field, Return changes it, Esc closes.
+5. Frames from box-drawing characters. The screen allows ASCII plus a declared set the Pi
+   font has; the viewers decode UTF-8.
+6. Live solo and mute: loop list F7 Mute, F8 Solo; editor F10 Mute, F11 Solo. Muted rows show
+   M and are dimmed, soloed rows S. Solos add up, solo beats mute, a group header covers its
+   voices, a muted voice chokes nothing. Not saved.
+7. Chain swing 50 to 75. Pattern swing follows the chain (`-`) or is its own value; existing
+   50 becomes "follows". A pattern played alone uses the chain in focus.
+8. Cue marker: replaces the unsaved runtime cue. `-` inserts a cue marker before the playing
+   pattern (saved with the chain). `.` and stop jump to the nearest cue marker before the
+   position, else the chain start. Chain screen F7 Cue inserts one by hand.
+9. Key map cleanup. Every screen: F12 Set, lists F1 Add and F2 Del, Return changes the field,
+   `^` enters, Esc back, Tab detail.
+   - Home: F1 Patt, F2 Chan, F3 Song, F4 Rout. Set: mode.
+   - Managers: unchanged.
+   - Song: F1 Add, F2 Up, F3 Down, F4 Rpt. Set: name, tempo, root, scale. Tempo belongs to
+     the song (owner 2026-12-11); a chain or pattern played alone uses the song in focus.
+   - Chain: F1 Add, F2 Up, F3 Down, F4 Rpt, F5 LpIn, F6 LpOt, F7 Cue. Set: name, swing.
+   - Loop list: F1 Add, F2 Del, F3 Grp+, F4 Grp, F7 Mute, F8 Solo. Set: pattern name, length,
+     swing, home scale.
+   - Editor: F1-F7 parameters, F9 Voic, F10 Mute, F11 Solo. Set: the loop's name, dest,
+     length, swing, choke, group, loop-wide note, and the way into its modulators.
+   - Modulators: unchanged. Routing: F1 Add, F2 Del, F7 Rig+, F8 Rig>. Set: instrument name,
+     port, channel.
+10. Free grid cursor on managers: Up from the grid's top row reaches the page line (Return
+    renames the page, Left/Right switch page); Down goes back into the grid.
+
+**Status 2026-12-11: built and deployed; owner checks pending.**
+- Choices made while building:
+  - Data: a drum-mapped loop writes its Note into the drum lane, other loops into degree
+    and octave. A fixed note left in a loop without a map still plays and shows as a note
+    name; Del on the step clears it.
+  - Loop-wide note (settings box): with a drum map Return cycles none, then each sound;
+    without one it takes "degree" or "degree octave" (3 -1).
+  - Step focus: Del plus a pad clears that step and ends its focus. An encoder push also
+    takes the focus. The first Esc in the editor closes the drawer and ends the focus; the
+    next Esc leaves. Opening the settings box closes the drawer.
+  - The focused step's light on the controller blinks every 250 ms.
+  - Mute silences a loop's notes; its CC lanes keep running. Solo and mute live in the
+    pattern data but are never written to the state file.
+  - Cue scope: the nearest cue marker before the position in the same chain. A pattern
+    played alone has no chain, so `-` there says "play the song".
+  - The header's "cue" shows where `.` returns to from the position.
+  - Tempo: a song made new gets the tempo playing now. The controller's tempo knob changes
+    the song in focus.
+  - Settings box fields: Home mode (compose only so far); song name, tempo, root, scale;
+    chain name, swing; pattern name, length, swing, home root, home scale; loop name, dest,
+    length, swing, group, choke (voices only), note, modulators; instrument name, port
+    (cycles), port typed, channel.
+  - F10 and F11 show as "Mut" and "Sol": the F-key cell has room for five characters.
+- Old files convert on load: project tempo moves to every song, pattern swing 50 becomes
+  "follows chain", the preset selection drops Drum. The Pi's state was backed up first to
+  /data/seq/state.before-m5.json.
+- Verified: 85 automated tests on Windows (chain swing timing, mute/solo/choke, cue
+  markers, old-file conversion, step focus, settings boxes, page line, song list, UTF-8
+  frames through the viewer parser split at every byte). The Pi's own state file loaded in
+  the new code before deploying. On the Pi: engine active, state loaded, outputs on the
+  laptop port, root read-only; over the network the home screen shows the song tempo
+  (86.0 BPM) and F12 draws the framed box as UTF-8.
+- Not verified: the Pi console showing the frame characters (no monitor attached); the new
+  seq-screen.exe and seq-remote.exe on the T480s; the blinking step light on the PCR32;
+  mute, solo, swing and cue by ear.
+
+## 6d. Milestone 6: Euclidean editing and hidden IDs (approved 2026-12-13)
+Scope: the two agreed items in section 3, "Euclidean editing in the step editor" and "Element
+references and names". Hidden IDs come first; the parallel patterns and library items in the
+Inbox depend on them.
+
+1. Hidden IDs.
+   - Every pattern, chain and song gets an ID, unique within the project. The project keeps
+     the next free number.
+   - Chain entries, song entries, the song sequence, the play list and the focus point to
+     IDs. The grid page and slot become only where an element is shown.
+   - Moving an element between slots changes no reference.
+   - Library: an imported element and its children get fresh IDs; their references inside the
+     template are rewritten to them.
+   - Old project files: on load, each element gets an ID and slot references become IDs. A
+     test loads a file from before this change.
+   - Messages and user lists name elements by name instead of slot (e.g. "chain verse").
+   - Duplicate names are allowed. Naming an element with a name another element of the same
+     kind already has flashes "name exists" on the message line.
+   - The grid view stays.
+2. Euclidean editing: as agreed in section 3. F8 in the step editor.
+
+3. Adding by browsing (agreed 2026-12-13). Adding a pattern to a chain, or a chain to a song,
+   was typed as a slot ("b1", "2.b1"). Now F1 Add opens a browser with pages as the path,
+   like folders: first the list of pages, Return enters a page and lists its elements by name,
+   Return on an element inserts it, Esc goes back one level and closes at the top. Up/Down
+   select.
+
+**Status 2026-12-13: built and deployed; owner checks pending.**
+- Choices made while building:
+  - IDs count per kind (patterns, chains, songs). A new element gets the highest ID in use
+    plus one, computed when needed; nothing extra is stored.
+  - Old files: an element gets the ID of the slot it sat in (page x 64 + slot + 1). An old
+    slot reference reads as that same number, so no reference is rewritten. Library
+    templates from before IDs get the same treatment when the library loads.
+  - Slot names (a1, 2.b1) are gone from the screen and messages. A grid cell shows `*` above
+    the name of the element in focus. Typed slot entry is removed.
+  - The name warning reads "name exists: another pattern is called ..." in the error colour.
+    Opening a library element whose name is taken warns the same way.
+  - Euclid figures follow Bjorklund's algorithm, as in Toussaint's Euclidean rhythms (3 of 8
+    is x..x..x., 5 of 8 is x.xx.xx.). Rotation shifts the figure later.
+  - Euclid mode opens with Steps = the loop's length and 4 pulses (fewer on a shorter loop).
+    Pulses never exceed Steps. Encoder pushes on the controller set the field like step keys,
+    and the step lights show the figure while it is dialled in.
+  - Euclid writes steps 1 to the loop's length; steps after the loop's end stay as they were.
+- Verified: 91 automated tests on Windows, among them: an old-format file (no IDs, slot
+  references) loads and plays the same patterns; library import gives new IDs and keeps
+  slot positions; moving an element keeps its references; the browser adds after the cursor
+  and Esc steps back; duplicate names warn; Euclid figures (E(3,8), E(5,8), E(5,13)), the cut
+  at the loop end, the light preview, Return and Esc. The Pi's own state.json was loaded with
+  the new code before deploying: every chain and song resolved to the same patterns as the old
+  slot references. On the Pi after deploying: state loaded, outputs on rtpmidid:Laptop; over
+  the network the chain browser and the Euclid box opened and closed without changing
+  state.json.
+- Backups on the Pi: /data/seq/state.before-m6.json and /data/seq/library.before-m6.
+- Not verified: Euclid and the browser by hand on the PCR32 and the laptop viewer; the
+  Euclid pattern by ear. state.json is rewritten in the new format at the next edit's
+  autosave.
+
+## 6e. Milestone 7: chain timelines (approved 2026-12-13)
+Scope: the section 3 items agreed on 2026-12-13: "Parallel patterns in chains", "Named pages
+as categories" and "Library with children". The chain changes from a list into a timeline.
+
+1. Song pattern grid.
+   - A song setting "grid", in steps, default 16 (F12 on the song screen).
+   - A new pattern and a new loop get the grid of the song in focus as their length.
+2. Chain timeline model.
+   - A chain holds placed blocks: a pattern ID and an absolute start step. A block is one
+     appearance of a pattern (a DAW's clip); editing the pattern changes all its blocks,
+     moving or deleting a block touches only that one. A block lasts its pattern's length.
+   - Rows come from pattern pages: a block sits on the row of its pattern's page.
+   - Markers (loop in, loop out, cue) sit at step positions. Several loop pairs still work.
+   - The chain ends where its last block ends.
+3. Playback.
+   - Every row plays at once. On a row one block plays at a time: a block starting cuts the
+     one before.
+   - Across rows, per instrument, the block that started most recently plays; the others'
+     loops for that instrument are silent until it ends.
+   - A loop out jumps back to its loop in; a block that spans the loop in plays from its
+     middle. `.` and the song end return to the cue, as today.
+   - Swing: loop, then pattern, then chain, as today, per block.
+   - A song plays its chains one after another, as today.
+   - Jumping while playing (ö / ä) moves the song position by one grid cell, landing on the
+     next step boundary as today. The header shows the chain and the cell, e.g. "verse 3/8".
+4. Chain screen, top level (the grid).
+   - Rows are pages, columns are grid cells of the song in focus. The cursor moves by cell;
+     a block shows its pattern's name across the cells it covers.
+   - F1 Add opens the add browser; the pattern lands at the cursor cell (snap to grid) or
+     after the last block on its own row (snap to last). Delete and moves work in whole cells:
+     Shift + Left/Right moves the block under the cursor by one cell, the cursor follows. F4
+     Rpt places a copy of the block right after itself on its row. F2/F3 (up/down) go. Markers go
+     on cell lines.
+   - A block off the grid shows marked (e.g. ~).
+5. Chain screen, one level deeper (F12 on a selected block): exact start step, offset from
+   the grid line, snap end to grid, pause n steps. Markers can be placed off the grid here.
+6. Import folders.
+   - A library import puts its pages into a folder named after what was opened ("demo",
+     then "demo 2" for a second import). The project's own pages stay at the top level.
+   - The manager's page line and the add browser show the folder level; timeline rows read
+     "demo/drums".
+7. Old files: a chain list converts to a timeline with its patterns end to end, each on its
+   page's row, and its markers at the matching steps. A test loads a file from before.
+
+No open points left (2026-12-13).
+
+**Status 2026-12-13: built and deployed; owner checks pending.**
+- Choices made while building:
+  - Per instrument, on equal start steps, the lower row wins.
+  - At most 16 rows play. Rows past 16 show their label in red and stay silent, with a line
+    saying so.
+  - The chain ends at its last block's end or at a loop out after it, whichever is later. A
+    loop out past the last block leaves a silent gap that still loops.
+  - A new chain gets a loop in at step 0 and a loop out at its end. That loop out follows the
+    end as blocks are added; a loop out anywhere else stays where it is.
+  - F5, F6 and F7 set a loop in, loop out or cue on the cursor cell's line. The same key on
+    the same line takes it away. Shift + Left/Right replaced the old F2/F3 moves.
+  - In the add browser, Return adds at the cursor cell and Tab adds after the last block on
+    the pattern's own row. The cursor goes to the new block.
+  - F4 Rpt places a copy right after the block under the cursor.
+  - A one-cell block shows only 3 letters of its name, so "pat1" and "pat2" look alike. The
+    info line names the block under the cursor: "> pat2 at step 17".
+  - `-` places the cue on the grid line of the playing cell.
+  - The header reads chain, cell/cells, step and cue cell.
+  - Block settings in the F12 box: block start, grid offset, snap end (Return moves the block
+    so it ends on the next grid line), pause before. "Marker" appears when the cursor cell
+    holds one, and sets its exact step.
+  - Import folders are named after the template: "demo", then "demo 2". The manager's page
+    line, the browser title and the row labels read "demo/drums".
+  - Both older chain formats convert: slot references (before Milestone 6) and IDs
+    (Milestone 6).
+- Verified: 100 automated tests on Windows, among them: old chain lists in a file convert
+  to blocks end to end with markers at their steps; rows play at once; a later block cuts
+  the one on its row; per instrument the latest start wins and a tie goes to the lower row
+  (the test fails when the tie rule is flipped); a loop out inside a block jumps back mid
+  pattern; append places on the pattern's own row and the end loop out follows; jumps by
+  grid cell and the cue on the cell line; the chain grid keys, markers, block settings and
+  the folder level in the browser; the song grid sets the length of new patterns; import
+  folders. The Pi's state.json was loaded with the new code in both the old and the
+  Milestone 6 format: the chain resolved to intro then six grooves, loop 0 to 112. On the
+  Pi after deploying: state loaded, outputs on rtpmidid:Laptop. The first Milestone 7
+  engine saved state.json in the new format at its shutdown; the blocks match the old list.
+  Over the network the chain grid, the cursor's block name and the browser showed and
+  closed.
+- Backups on the Pi: /data/seq/state.before-m7.json (no edits since 19:33, so it matches the
+  last edited state), /data/seq/library.before-m7, and the Milestone 6 binary as
+  /data/seq/engine/seq-engine.m6.
+- Not verified: playback by ear through the VSTs (parallel rows, cuts, loop jumps mid
+  block); the chain grid by hand on the PCR32 and on a real keyboard (Shift + arrows only in
+  tests); the block settings box by hand.
 
 ## 7. Device mapping layer (agreed 2026-11-18)
 Hardware details (BCR32 included) are unknown, so the engine never sees raw device MIDI.
@@ -602,20 +950,57 @@ then removed from this list.
 - Pi clock after boot: the Zero has no battery clock and the read-only root keeps the saved time
   from advancing, so the clock starts at the last writable boot until network time corrects it.
   Log timestamps from the first seconds after boot are wrong. Harmless for the music.
-- Pi console on a 1024 x 768 monitor (owner approved 2026-12-10): console font 12 x 24
-  (e.g. Terminus) in `/etc/default/console-setup`, giving the 85 x 32 characters the engine
-  draws. Engine unit gets `--tty /dev/tty1 --keyboard auto`; the login prompt on tty1 is
-  turned off. Root changes go through the deploy script's remount. Verify with the monitor
-  and keyboard plugged in.
-- Chain pattern list editing (owner 2026-12-10): on the chain screen, at the cursor: add a
-  pattern after the cursor, move the entry up or down, repeat it. Markers inserted between
-  patterns: cue, loop in, loop out. A new chain has a loop in before the first pattern and a
-  loop out after the last. What cue and the loop markers do during playback is to be settled
-  before building.
-- Findability (owner 2026-12-10): pattern swing (loop list F8) and song root and scale (song
-  screen F1, F2) exist but the owner could not find them. Revisit in the key map cleanup.
 
 ## Changelog
+- 1.62 (2026-12-13): Milestone 7 built and deployed.
+- 1.61 (2026-12-13): Milestone 7: jumps by grid cell; no open points left.
+- 1.60 (2026-12-13): Milestone 7: block defined; Shift + arrows move a block by one cell.
+- 1.59 (2026-12-13): Milestone 7: snap to last means after the last block on the row.
+- 1.58 (2026-12-13): Milestone 7 proposed: chain timelines.
+- 1.57 (2026-12-13): Agreed: library imports land in a folder per import.
+- 1.56 (2026-12-13): Agreed: named pages as categories, nothing more.
+- 1.55 (2026-12-13): Agreed: pause in steps; parallel patterns moved to section 3.
+- 1.54 (2026-12-13): Agreed: song grid sets the length of new patterns and loops.
+- 1.53 (2026-12-13): Agreed: grid-level chain screen, details one level deeper; general direction: lean main workflow.
+- 1.52 (2026-12-13): Agreed: markers at step positions; grid-first workflow principle.
+- 1.51 (2026-12-13): Agreed: across rows the latest start wins per instrument.
+- 1.50 (2026-12-13): Agreed: chain rows come from pattern pages; same row cuts.
+- 1.49 (2026-12-13): Agreed: placed patterns store absolute start steps.
+- 1.48 (2026-12-13): Inbox: chain timeline, song pattern grid, append modes (in discussion).
+- 1.47 (2026-12-13): Agreed: chains as song parts, intent only.
+- 1.46 (2026-12-13): Milestone 6 built and deployed.
+- 1.45 (2026-12-13): Build stage opened for Milestone 6.
+- 1.44 (2026-12-13): Milestone 6: adding to chains and songs by browsing pages, then elements.
+- 1.43 (2026-12-13): Milestone 6 proposed: hidden IDs, Euclidean editing.
+- 1.42 (2026-12-13): Agreed: hidden IDs for references; names are labels; duplicate names warn.
+- 1.41 (2026-12-13): Inbox: grid names not needed, pages as lists; library saves and loads with children.
+- 1.40 (2026-12-13): Inbox: collision precedence is per instrument.
+- 1.39 (2026-12-13): Inbox: both layering workflows stay; collision rule for parallel patterns.
+- 1.38 (2026-12-13): Inbox: chains as song parts, parallel patterns in chains, named pages as categories.
+- 1.37 (2026-12-13): Length per lane dropped.
+- 1.36 (2026-12-13): Agreed: Euclidean editing on the step keys; Steps is the figure length only.
+- 1.35 (2026-12-13): Agreed: modulation matrix direction, instant modulation with loop protection.
+- 1.34 (2026-12-13): Inbox: Euclidean editing in the step editor.
+- 1.33 (2026-12-13): Open question: modulation matrix feedback rule.
+- 1.32 (2026-12-13): Inbox: modulation matrix (maybe, later): -1 .. 1 per crossing, auto range, any lane value to any other.
+- 1.31 (2026-12-11): Milestone 5 built and deployed; inbox and notes cleared.
+- 1.30 (2026-12-11): Milestone 5 scope approved; tempo moves to the song.
+- 1.29 (2026-12-11): Build stage opened for Milestone 5.
+- 1.28 (2026-12-11): Agreed: step focus rules.
+- 1.27 (2026-12-11): Inbox: focused step follows preset cycling.
+- 1.26 (2026-12-11): Agreed: solo and mute are live state.
+- 1.25 (2026-12-11): Inbox: solo and mute per loop.
+- 1.24 (2026-12-11): Agreed: writing a note switches the step on.
+- 1.23 (2026-12-11): Agreed: one note parameter, its form from the instrument.
+- 1.22 (2026-12-11): Inbox: character set; Drum vs Pitch contradiction.
+- 1.21 (2026-12-11): Inbox: cursor rules; frames from box-drawing characters.
+- 1.20 (2026-12-11): Inbox: loop settings in the editor, cursor and Return, framed masks.
+- 1.19 (2026-12-11): Inbox: drum voice per loop.
+- 1.18 (2026-12-11): Back to discussion; inbox for unsorted owner ideas.
+- 1.17 (2026-12-10): Controller feedback follows every change.
+- 1.16 (2026-12-10): Note: chain swing, inherited by patterns by default.
+- 1.15 (2026-12-10): Loop markers in chains; cue marker stays open.
+- 1.14 (2026-12-10): Notes built: chain list editing, Pi console.
 - 1.13 (2026-12-10): Notes: chain list editing and markers; findability of swing and scale.
 - 1.12 (2026-12-10): Drum maps on instruments; example project.
 - 1.11 (2026-12-10): F11 moves a loop between groups.

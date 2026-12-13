@@ -4,7 +4,7 @@
 //! Usage: seq-engine [--state P] [--library DIR] [--routing P] [--profile P] [--port N]
 //!                   [--tty /dev/tty1] [--keyboard auto|PATH] [--seconds N] [--print] [--stats]
 
-use seq_engine::control::{Feedback, Profile};
+use seq_engine::control::{Feedback, Mirror, Profile};
 use seq_engine::keys::KeyEvent;
 use seq_engine::library::Library;
 use seq_engine::midi::{Outputs, Routing};
@@ -275,12 +275,12 @@ fn main() {
 
     let t0 = Instant::now();
     let now = || t0.elapsed().as_nanos() as u64;
-    let seq = Sequencer::new(state.project.tempo_milli);
+    let seq = Sequencer::new(state.project.tempo_milli());
     let mut app = App::new(state, seq, library);
     app.ports = ports_now;
     let mut screen = Screen::default();
     let mut last_frame = 0u64;
-    let mut last_view = app.view;
+    let mut mirror = Mirror::default();
     let mut autosave = Autosave::new(AUTOSAVE_QUIET_NS, AUTOSAVE_MAX_WAIT_NS);
     let (mut sent, mut worst_late_ns) = (0u64, 0u64);
     let (mut frames, mut worst_frame_ns) = (0u64, 0u64);
@@ -318,16 +318,20 @@ fn main() {
                 println!("{:>9.3} ms  {:?}", at as f64 / 1e6, e);
             }
         };
+        if needs_refresh {
+            mirror.forget();
+            needs_refresh = false;
+        }
         let mut fb = |f: Feedback| {
             if let Some(c) = feedback.as_mut() {
-                let _ = c.send(&profile.encode(f));
+                let msg = profile.encode(f);
+                if mirror.differs(msg) {
+                    if c.send(&msg).is_ok() {
+                        mirror.sent(msg);
+                    }
+                }
             }
         };
-        if needs_refresh || app.view != last_view {
-            app.refresh(&mut fb);
-            needs_refresh = false;
-            last_view = app.view;
-        }
 
         // Wait for input or the next tick, whichever comes first.
         let n = now();
@@ -364,6 +368,8 @@ fn main() {
                 screen.force_full();
             }
             app.render(n, &mut screen);
+            // The controller follows the same state as the screen: only changes go out.
+            app.refresh(now(), &mut fb);
             let mut frame = Vec::with_capacity(512);
             screen.diff(&mut frame);
             if !frame.is_empty() {

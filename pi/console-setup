@@ -1,0 +1,12 @@
+# CONFIGURATION FILE FOR SETUPCON (installed by scripts/deploy-pi.sh)
+# The engine draws its 85 x 32 screen on tty1: a 1024 x 768 panel in 12 x 24 Terminus.
+
+ACTIVE_CONSOLES="/dev/tty[1-6]"
+
+CHARMAP="UTF-8"
+
+CODESET="Uni2"
+FONTFACE="Terminus"
+FONTSIZE="12x24"
+
+VIDEOMODE=

@@ -1,8 +1,9 @@
 //! The global library: templates copied out of a project and back in. A chain template carries
 //! the pages its patterns sit on, a song template the pages of its chains and their patterns.
-//! Opening one adds those pages to the project's books, so slots keep their positions.
+//! Opening one adds those pages to the project's books, so slots keep their positions; the
+//! opened elements get new IDs and their references follow.
 
-use crate::model::{Book, Chain, Instrument, Kind, Page, Pattern, Project, SlotRef, Song};
+use crate::model::{assign_slot_ids, Book, Chain, Element, Id, Instrument, Kind, Page, Pattern, Project, SlotRef, Song};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -40,104 +41,129 @@ impl Template {
     }
 }
 
-/// Copies the pages that `refs` point into, keeping only the referenced slots, and rewrites
-/// `refs` to the copied pages' positions.
-fn take_pages<T: Clone>(book: &Book<T>, refs: &mut [SlotRef]) -> Vec<Page<T>> {
+/// Copies the pages the elements `ids` sit on, keeping only those elements in their slots.
+fn take_pages<T: Element + Clone>(book: &Book<T>, ids: impl Iterator<Item = Id>) -> Vec<Page<T>> {
     let mut order: Vec<u16> = Vec::new();
-    for r in refs.iter() {
-        if !order.contains(&r.page) {
-            order.push(r.page);
-        }
-    }
-    let mut pages: Vec<Page<T>> = order
-        .iter()
-        .map(|p| Page::new(book.pages.get(*p as usize).map_or("", |pg| pg.name.as_str())))
-        .collect();
-    for r in refs.iter_mut() {
-        let i = order.iter().position(|p| *p == r.page).unwrap_or(0);
-        if let Some(v) = book.get(*r) {
-            pages[i].slots[r.slot as usize] = Some(v.clone());
-        }
-        r.page = i as u16;
+    let mut pages: Vec<Page<T>> = Vec::new();
+    for id in ids {
+        let (Some(r), Some(v)) = (book.find(id), book.get(id)) else { continue };
+        let i = match order.iter().position(|p| *p == r.page) {
+            Some(i) => i,
+            None => {
+                order.push(r.page);
+                pages.push(Page::new(book.pages.get(r.page as usize).map_or("", |pg| pg.name.as_str())));
+                pages.len() - 1
+            }
+        };
+        pages[i].slots[r.slot as usize] = Some(v.clone());
     }
     pages
 }
 
+/// The element with `id` on template pages.
+fn find_in<T: Element>(pages: &[Page<T>], id: Id) -> Option<&T> {
+    pages.iter().flat_map(|p| p.slots.iter().flatten()).find(|v| v.id() == id)
+}
+
 pub fn chain_template(chain: &Chain, patterns: &Book<Pattern>) -> Template {
-    let mut chain = chain.clone();
-    let patterns = take_pages(patterns, &mut chain.entries);
-    Template::Chain { chain, patterns }
+    let patterns = take_pages(patterns, chain.patterns());
+    Template::Chain { chain: chain.clone(), patterns }
 }
 
 pub fn song_template(song: &Song, chains: &Book<Chain>, patterns: &Book<Pattern>) -> Template {
-    let mut song = song.clone();
-    let mut chain_pages = take_pages(chains, &mut song.entries);
-    // Every pattern used by any of the copied chains, collected across them so a pattern
-    // used twice is copied once.
-    let mut refs: Vec<SlotRef> = Vec::new();
-    for page in &chain_pages {
-        for c in page.slots.iter().flatten() {
-            refs.extend(c.entries.iter().copied());
-        }
-    }
-    let originals = refs.clone();
-    let pattern_pages = take_pages(patterns, &mut refs);
-    for page in &mut chain_pages {
-        for c in page.slots.iter_mut().flatten() {
-            for e in &mut c.entries {
-                if let Some(i) = originals.iter().position(|o| o == e) {
-                    *e = refs[i];
-                }
-            }
-        }
-    }
-    Template::Song { song, chains: chain_pages, patterns: pattern_pages }
+    let chain_pages = take_pages(chains, song.entries.iter().copied());
+    let used = chain_pages.iter().flat_map(|p| p.slots.iter().flatten()).flat_map(|c| c.patterns()).collect::<Vec<_>>();
+    let pattern_pages = take_pages(patterns, used.into_iter());
+    Template::Song { song: song.clone(), chains: chain_pages, patterns: pattern_pages }
 }
 
 /// The template of the element in a slot, or None if the slot is empty.
 pub fn extract(project: &Project, kind: Kind, r: SlotRef) -> Option<Template> {
     Some(match kind {
-        Kind::Pattern => Template::Pattern(project.patterns.get(r)?.clone()),
-        Kind::Chain => chain_template(project.chains.get(r)?, &project.patterns),
-        Kind::Song => song_template(project.songs.get(r)?, &project.chains, &project.patterns),
+        Kind::Pattern => Template::Pattern(project.patterns.at(r)?.clone()),
+        Kind::Chain => chain_template(project.chains.at(r)?, &project.patterns),
+        Kind::Song => song_template(project.songs.at(r)?, &project.chains, &project.patterns),
     })
 }
 
-fn append_pages<T>(book: &mut Book<T>, pages: Vec<Page<T>>) -> u16 {
-    let base = book.pages.len() as u16;
-    book.pages.extend(pages);
-    base
+/// Gives the template's elements IDs not used in `book` yet; returns old and new ID pairs.
+fn renumber<T: Element>(book: &Book<T>, pages: &mut [Page<T>]) -> Vec<(Id, Id)> {
+    let mut next = book.next_id().0;
+    let mut map = Vec::new();
+    for v in pages.iter_mut().flat_map(|p| p.slots.iter_mut().flatten()) {
+        map.push((v.id(), Id(next)));
+        v.set_id(Id(next));
+        next += 1;
+    }
+    map
 }
 
-/// Puts a template into slot `r` of its kind's book. Children arrive as new pages. A rig
-/// replaces the project's instrument list.
+fn remap(id: &mut Id, map: &[(Id, Id)]) {
+    if let Some((_, new)) = map.iter().find(|(old, _)| old == id) {
+        *id = *new;
+    }
+}
+
+fn remap_chain(c: &mut Chain, map: &[(Id, Id)]) {
+    for b in &mut c.blocks {
+        remap(&mut b.pattern, map);
+    }
+}
+
+/// The folder an import's pages go into: the element's name, counted up while taken.
+fn folder_for(project: &Project, name: &str) -> String {
+    let taken = |f: &str| {
+        project.patterns.pages.iter().any(|p| p.folder == f) || project.chains.pages.iter().any(|p| p.folder == f)
+    };
+    let mut f = name.to_string();
+    let mut n = 1;
+    while taken(&f) {
+        n += 1;
+        f = format!("{name} {n}");
+    }
+    f
+}
+
+fn into_folder<T>(pages: &mut [Page<T>], folder: &str) {
+    for p in pages {
+        p.folder = folder.into();
+    }
+}
+
+/// Puts a template into slot `r` of its kind's book. Children arrive as new pages with new
+/// IDs, in a folder named after the template. A rig replaces the project's instrument list.
 pub fn import(project: &mut Project, t: Template, r: SlotRef) {
+    let folder = folder_for(project, t.name());
     match t {
         Template::Rig { instruments, .. } => project.instruments = instruments,
-        Template::Pattern(p) => project.patterns.put(r, Some(p)),
-        Template::Chain { mut chain, patterns } => {
-            let base = append_pages(&mut project.patterns, patterns);
-            for e in &mut chain.entries {
-                e.page += base;
-            }
-            project.chains.put(r, Some(chain));
+        Template::Pattern(p) => {
+            project.patterns.insert(r, p);
         }
-        Template::Song { mut song, mut chains, patterns } => {
-            let pbase = append_pages(&mut project.patterns, patterns);
-            for page in &mut chains {
-                for c in page.slots.iter_mut().flatten() {
-                    for e in &mut c.entries {
-                        e.page += pbase;
-                    }
-                }
+        Template::Chain { mut chain, mut patterns } => {
+            let map = renumber(&project.patterns, &mut patterns);
+            remap_chain(&mut chain, &map);
+            into_folder(&mut patterns, &folder);
+            project.patterns.pages.extend(patterns);
+            project.chains.insert(r, chain);
+        }
+        Template::Song { mut song, mut chains, mut patterns } => {
+            let pmap = renumber(&project.patterns, &mut patterns);
+            for c in chains.iter_mut().flat_map(|p| p.slots.iter_mut().flatten()) {
+                remap_chain(c, &pmap);
             }
-            let cbase = append_pages(&mut project.chains, chains);
+            let cmap = renumber(&project.chains, &mut chains);
             for e in &mut song.entries {
-                e.page += cbase;
+                remap(e, &cmap);
             }
-            project.songs.put(r, Some(song));
+            into_folder(&mut patterns, &folder);
+            into_folder(&mut chains, &folder);
+            project.patterns.pages.extend(patterns);
+            project.chains.pages.extend(chains);
+            project.songs.insert(r, song);
         }
     }
+    // Templates stored by older versions get the same repairs as an older project file.
+    project.normalise();
 }
 
 /// One row of the library page's tree.
@@ -153,9 +179,9 @@ pub struct Row {
 pub enum Pick {
     Whole(usize),
     /// A chain inside a song template.
-    Chain { item: usize, at: SlotRef },
+    Chain { item: usize, id: Id },
     /// A pattern inside a chain or song template.
-    Pattern { item: usize, at: SlotRef },
+    Pattern { item: usize, id: Id },
 }
 
 pub struct Library {
@@ -176,7 +202,16 @@ impl Library {
             let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
             paths.sort();
             for p in paths {
-                if let Some(t) = std::fs::read(&p).ok().and_then(|d| serde_json::from_slice(&d).ok()) {
+                if let Some(mut t) = std::fs::read(&p).ok().and_then(|d| serde_json::from_slice::<Template>(&d).ok()) {
+                    // Templates from before IDs: their children take the IDs of their slots.
+                    match &mut t {
+                        Template::Chain { patterns, .. } => assign_slot_ids(patterns),
+                        Template::Song { chains, patterns, .. } => {
+                            assign_slot_ids(chains);
+                            assign_slot_ids(patterns);
+                        }
+                        Template::Pattern(_) | Template::Rig { .. } => {}
+                    }
                     items.push(t);
                 }
             }
@@ -207,29 +242,29 @@ impl Library {
                 label: format!("{} {}", t.label(), t.name()),
                 pick: mine(k).then_some(Pick::Whole(item)),
             });
-            let pattern_rows = |rows: &mut Vec<Row>, pages: &Vec<Page<Pattern>>, depth: usize, refs: &[SlotRef]| {
-                for at in refs {
-                    if let Some(p) = pages.get(at.page as usize).and_then(|pg| pg.slots[at.slot as usize].as_ref()) {
+            let pattern_rows = |rows: &mut Vec<Row>, pages: &Vec<Page<Pattern>>, depth: usize, ids: &[Id]| {
+                for id in ids {
+                    if let Some(p) = find_in(pages, *id) {
                         rows.push(Row {
                             depth,
                             label: format!("pattern {}", p.name),
-                            pick: mine(Kind::Pattern).then_some(Pick::Pattern { item, at: *at }),
+                            pick: mine(Kind::Pattern).then_some(Pick::Pattern { item, id: *id }),
                         });
                     }
                 }
             };
             match t {
                 Template::Pattern(_) | Template::Rig { .. } => {}
-                Template::Chain { chain, patterns } => pattern_rows(&mut rows, patterns, 1, &chain.entries),
+                Template::Chain { chain, patterns } => pattern_rows(&mut rows, patterns, 1, &chain.patterns().collect::<Vec<_>>()),
                 Template::Song { song, chains, patterns } => {
-                    for at in &song.entries {
-                        if let Some(c) = chains.get(at.page as usize).and_then(|pg| pg.slots[at.slot as usize].as_ref()) {
+                    for id in &song.entries {
+                        if let Some(c) = find_in(chains, *id) {
                             rows.push(Row {
                                 depth: 1,
                                 label: format!("chain {}", c.name),
-                                pick: mine(Kind::Chain).then_some(Pick::Chain { item, at: *at }),
+                                pick: mine(Kind::Chain).then_some(Pick::Chain { item, id: *id }),
                             });
-                            pattern_rows(&mut rows, patterns, 2, &c.entries);
+                            pattern_rows(&mut rows, patterns, 2, &c.patterns().collect::<Vec<_>>());
                         }
                     }
                 }
@@ -247,17 +282,16 @@ impl Library {
     pub fn resolve(&self, pick: Pick) -> Option<Template> {
         match pick {
             Pick::Whole(i) => self.items.get(i).cloned(),
-            Pick::Pattern { item, at } => {
+            Pick::Pattern { item, id } => {
                 let pages = match self.items.get(item)? {
                     Template::Chain { patterns, .. } | Template::Song { patterns, .. } => patterns,
                     Template::Pattern(_) | Template::Rig { .. } => return None,
                 };
-                Some(Template::Pattern(pages.get(at.page as usize)?.slots.get(at.slot as usize)?.clone()?))
+                Some(Template::Pattern(find_in(pages, id)?.clone()))
             }
-            Pick::Chain { item, at } => {
+            Pick::Chain { item, id } => {
                 let Template::Song { chains, patterns, .. } = self.items.get(item)? else { return None };
-                let chain = chains.get(at.page as usize)?.slots.get(at.slot as usize)?.clone()?;
-                Some(chain_template(&chain, &Book { pages: patterns.clone() }))
+                Some(chain_template(find_in(chains, id)?, &Book { pages: patterns.clone() }))
             }
         }
     }

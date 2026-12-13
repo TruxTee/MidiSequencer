@@ -1,7 +1,7 @@
 //! What survives a power cut: the project and the global presets, in one JSON file written
 //! atomically. Milestone 1 files (one pattern of 4 tracks) are converted on load.
 
-use crate::model::{Cell, Loop, Pattern, Project, Scale, ScaleKind};
+use crate::model::{Cell, Loop, Pattern, Project, Scale, ScaleKind, SlotRef};
 use crate::presets::Presets;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -93,7 +93,9 @@ fn convert(old: OldState, instruments: &[String]) -> State {
         pattern.loops.push(lp);
     }
     let mut project = Project::with_pattern(pattern, chromatic);
-    project.tempo_milli = old.bpm_milli;
+    if let Some(s) = project.songs.at_mut(SlotRef::FIRST) {
+        s.tempo_milli = old.bpm_milli;
+    }
     State { project, presets: Presets::default() }
 }
 

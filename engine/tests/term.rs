@@ -46,3 +46,21 @@ fn a_9_7_inch_panel_on_a_14_inch_full_hd_screen() {
     // Same density on both sides: unchanged.
     assert_eq!(real_size((1024, 768), 9.7, (1024, 768), 9.7), (1024, 768));
 }
+
+#[test]
+fn frame_characters_arrive_as_utf8_even_split_inside_a_character() {
+    use seq_engine::screen::Screen;
+    use seq_engine::term::Term;
+    let mut s = Screen::default();
+    s.frame(0, 0, 4, 3, "", 7, 4);
+    s.text(0, 3, "a\u{263a}b", 7, 0); // not in the declared set: shown as '?'
+    let mut out = Vec::new();
+    s.diff(&mut out);
+    for cut in 0..out.len() {
+        let mut t = Term::default();
+        t.feed(&out[..cut]);
+        t.feed(&out[cut..]);
+        let row = |y: usize| (1..5).map(|x| t.cell(x, y).ch).collect::<String>();
+        assert_eq!((row(0), row(2), row(3)), ("┌──┐".into(), "└──┘".into(), "a?b ".into()), "cut at {cut}");
+    }
+}

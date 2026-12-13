@@ -5,12 +5,12 @@ use crate::control::{Control, Feedback, Transport, ENCODERS};
 use crate::keys::{self, KeyEvent, KeyKind};
 use crate::library::{self, Library, Row, Template};
 use crate::model::{
-    clip_name, hash32, next_name, note_name, Cell, Chain, DrumSound, Group, Instrument, Kind, Loop, LoopRow, Mod, Page, Pattern,
-    Project, Rate, Retrigger, ScaleKind, Shape, SlotRef, Song, SysEvent, MAX_EVENTS, MAX_HITS, MAX_LOOPS, NAME_MAX,
-    SLOTS, STEPS, SWING_MAX, SWING_MIN,
+    clip_name, hash32, next_name, note_name, Cell, Chain, DrumSound, Group, Instrument, Kind, Loop, LoopRow, Mark, Marker, Mod, Page,
+    Euclid, Id, Pattern, Project, Rate, Retrigger, ScaleKind, Shape, SlotRef, Song, SysEvent, MAX_EVENTS, MAX_HITS, MAX_LOOPS, NAME_MAX,
+    MAX_ROWS, NOTE_NAMES, SLOTS, STEPS, SWING_MAX, SWING_MIN, TEMPO_MAX, TEMPO_MIN,
 };
 use crate::ports::{resolve, stable_name};
-use crate::presets::{self, value_label, CcMode, Dim, Param, Presets, Value};
+use crate::presets::{self, value_label, CcMode, Dim, Param, Presets, Value, OCTAVE_MAX, OCTAVE_MIN};
 use crate::screen::{Screen, BLACK, BLUE, BRIGHT, CYAN, GREEN, H, RED, W, WHITE, YELLOW};
 use crate::sequencer::{Event, Sequencer, Source};
 use crate::state::State;
@@ -25,6 +25,8 @@ const FKEY_ROW: usize = H - 1;
 /// Octave range a pitch can reach with encoders.
 const ENC_OCTAVE_MIN: i16 = -4;
 const ENC_OCTAVE_MAX: i16 = 4;
+/// The focused step's light on the controller blinks with this half period.
+const BLINK_NS: u64 = 250_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -84,18 +86,116 @@ enum Purpose {
     GroupName,
     Choke,
     InstrumentName { rename: bool },
+    PageName { kind: Kind },
+    LoopRename,
+    /// The loop-wide note of a loop without a drum map: a degree, optionally an octave.
+    LoopNote,
     InstrumentPort,
     InstrumentChannel,
     RigName,
     LoopLength,
     PatternLength,
     PatternSwing,
+    ChainSwing,
     LoopSwing,
     ModRate,
     ModDepth,
     ModOffset,
-    Tempo,
+    SongTempo,
+    SongGrid,
+    /// Block under the chain cursor: start step, offset from its grid line, pause after the
+    /// block before it on its row.
+    BlockStart,
+    BlockOffset,
+    BlockPause,
+    /// The marker in the chain cursor's cell, moved to a step.
+    MarkStep,
     Value(Param),
+}
+
+/// One field of a settings box (F12). Which fields a screen offers is declared in
+/// `App::settings`; Return changes the field under the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Setting {
+    Mode,
+    /// Name of the element the screen edits.
+    Name(Kind),
+    Tempo,
+    Root,
+    Scale,
+    ChainSwing,
+    PatternLength,
+    PatternSwing,
+    HomeRoot,
+    HomeScale,
+    LoopName,
+    Dest,
+    LoopLength,
+    LoopSwing,
+    Group,
+    Choke,
+    Note,
+    Mods,
+    InstName,
+    Port,
+    PortTyped,
+    Channel,
+    Grid,
+    BlockStart,
+    BlockOffset,
+    BlockSnapEnd,
+    BlockPause,
+    MarkStep,
+}
+
+impl Setting {
+    fn label(self) -> &'static str {
+        match self {
+            Setting::Mode => "mode",
+            Setting::Name(_) | Setting::LoopName | Setting::InstName => "name",
+            Setting::Tempo => "tempo",
+            Setting::Root => "root",
+            Setting::Scale => "scale",
+            Setting::ChainSwing | Setting::PatternSwing | Setting::LoopSwing => "swing",
+            Setting::PatternLength | Setting::LoopLength => "length",
+            Setting::HomeRoot => "home root",
+            Setting::HomeScale => "home scale",
+            Setting::Dest => "dest",
+            Setting::Group => "group",
+            Setting::Choke => "choke",
+            Setting::Note => "note",
+            Setting::Mods => "modulators",
+            Setting::Port => "port",
+            Setting::PortTyped => "port typed",
+            Setting::Channel => "channel",
+            Setting::Grid => "grid",
+            Setting::BlockStart => "block start",
+            Setting::BlockOffset => "grid offset",
+            Setting::BlockSnapEnd => "snap end",
+            Setting::BlockPause => "pause before",
+            Setting::MarkStep => "marker",
+        }
+    }
+}
+
+/// Moves an entry of a song or chain list: F2 up, F3 down, F4 repeats it. Returns the
+/// cursor's new place, or None if nothing moved.
+fn move_entry<T: Copy>(v: &mut Vec<T>, i: usize, f: u8) -> Option<usize> {
+    match f {
+        2 if i > 0 && i < v.len() => {
+            v.swap(i, i - 1);
+            Some(i - 1)
+        }
+        3 if i + 1 < v.len() => {
+            v.swap(i, i + 1);
+            Some(i + 1)
+        }
+        4 if i < v.len() => {
+            v.insert(i + 1, v[i]);
+            Some(i + 1)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -137,8 +237,8 @@ pub struct App {
     /// Output ports that exist right now, kept up to date by the caller.
     pub ports: Vec<String>,
     cursor: [SlotRef; 3],
-    /// The slot opened with F8 (pattern for the loop list and step mode, or chain, or song).
-    edit: SlotRef,
+    /// The element opened with `^` (pattern for the loop list and step mode, or chain, or song).
+    edit: Id,
     loop_sel: usize,
     /// Cursor in the loop list, whose rows include groups.
     loop_row: usize,
@@ -156,6 +256,38 @@ pub struct App {
     del_held: bool,
     wide: bool,
     repeats: u32,
+    /// The open settings box and its selected field.
+    settings: Option<usize>,
+    /// The step pad hit last in the editor: preset cycling and Home/End rewrite it.
+    step_focus: Option<usize>,
+    /// The manager cursor is on the page line above the grid.
+    page_line: bool,
+    /// The open add browser on the chain or song screen.
+    browse: Option<Browse>,
+    /// Euclid mode in the step editor (F8): the figure and the field the step keys set.
+    euclid: Option<(Euclid, usize)>,
+    /// Chain screen cursor: grid cell and row.
+    chain_cell: usize,
+    chain_row: usize,
+}
+
+/// F1 Add on the chain or song screen: pages and import folders first, then the elements of
+/// one page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Browse {
+    /// The import folder entered; None for the top level.
+    folder: Option<String>,
+    /// The page entered; None while pages are listed.
+    page: Option<usize>,
+    sel: usize,
+}
+
+/// One row of the add browser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BrowseRow {
+    Folder(String),
+    Page(usize),
+    Element(Id),
 }
 
 impl App {
@@ -170,7 +302,7 @@ impl App {
             view: View::Home,
             ports: Vec::new(),
             cursor: [SlotRef::FIRST; 3],
-            edit: SlotRef::FIRST,
+            edit: Id::NONE,
             loop_sel: 0,
             loop_row: 0,
             list_sel: 0,
@@ -186,8 +318,15 @@ impl App {
             del_held: false,
             wide: false,
             repeats: 0,
+            settings: None,
+            step_focus: None,
+            page_line: false,
+            browse: None,
+            euclid: None,
+            chain_cell: 0,
+            chain_row: 0,
         };
-        app.seq.set_tempo(app.project.tempo_milli);
+        app.edit = app.project.focus.pattern;
         app.sync(0, &mut |_, _| {});
         app
     }
@@ -216,6 +355,10 @@ impl App {
             self.seq.set_source(want, &self.project, now, out);
         } else {
             self.seq.rebuild(&self.project);
+        }
+        let tempo = self.project.tempo_milli().clamp(TEMPO_MIN, TEMPO_MAX);
+        if tempo != self.seq.bpm_milli() {
+            self.seq.set_tempo(tempo);
         }
     }
 
@@ -280,13 +423,18 @@ impl App {
                     5..=12 => 2,
                     _ => 4,
                 };
-                let pos = self.seq.position();
-                let to = if ev.code == keys::O_UMLAUT { pos.saturating_sub(by) } else { pos + by };
+                // By grid cells of the chain that plays, from the cell's start.
+                let g = self.seq.timeline().grid.max(1);
+                let cur = self.seq.current_step();
+                let base = self.seq.part().map_or(0, |p| p.start);
+                let cell = base + (cur - base) / g * g;
+                let to = if ev.code == keys::O_UMLAUT { cell.saturating_sub(by * g) } else { cell + by * g };
                 self.seq.jump(to, now, out);
                 return;
             }
             keys::DASH if ev.kind == KeyKind::Press => {
-                self.seq.set_cue();
+                self.place_cue();
+                self.sync(now, out);
                 return;
             }
             keys::DOT if ev.kind == KeyKind::Press => {
@@ -294,8 +442,19 @@ impl App {
                 return;
             }
             keys::ESC => {
-                if self.stepping() && now < self.drawer_until {
+                if self.settings.take().is_some() {
+                    return;
+                }
+                if self.browse.is_some() {
+                    return self.browse_back();
+                }
+                if self.euclid.take().is_some() {
+                    return self.ok("euclid discarded");
+                }
+                // In the editor Esc first closes the drawer and ends the step focus.
+                if self.stepping() && (now < self.drawer_until || self.step_focus.is_some()) {
                     self.drawer_until = 0;
+                    self.step_focus = None;
                     return;
                 }
                 self.view = match self.view {
@@ -318,6 +477,21 @@ impl App {
         if ev.kind == KeyKind::Repeat && !matches!(ev.code, keys::UP | keys::DOWN | keys::LEFT | keys::RIGHT) {
             return;
         }
+        if self.euclid.is_some() && self.stepping() {
+            self.euclid_key(ev.code);
+            self.sync(now, out);
+            return;
+        }
+        if self.settings.is_some() || keys::fkey(ev.code) == Some(12) {
+            self.settings_key(ev.code);
+            self.sync(now, out);
+            return;
+        }
+        if self.browse.is_some() {
+            self.browse_key(ev.code);
+            self.sync(now, out);
+            return;
+        }
         match self.view {
             View::Home => self.home_key(ev.code),
             View::Manager(k) => self.manager_key(k, ev.code),
@@ -325,11 +499,33 @@ impl App {
             View::Loops => self.loops_key(ev.code),
             View::Step | View::Group => self.step_key(ev.code, now),
             View::Mods => self.mods_key(ev.code, now),
-            View::Chain | View::Song => self.list_key(ev.code),
+            View::Chain => self.chain_key(ev.code),
+            View::Song => self.list_key(ev.code),
             View::Routing => self.routing_key(ev.code),
             View::Rigs => self.rigs_key(ev.code),
         }
+        if !self.stepping() {
+            self.step_focus = None;
+            self.euclid = None;
+        }
         self.sync(now, out);
+    }
+
+    /// `-`: a cue marker into the playing chain, on the grid line of the cell that plays.
+    fn place_cue(&mut self) {
+        let Some(part) = self.seq.part().copied().filter(|p| p.chain != Id::NONE) else {
+            return self.err("cue markers go into chains: play the song");
+        };
+        let g = self.seq.timeline().grid.max(1);
+        let step = ((self.seq.current_step() - part.start) / g * g) as u32;
+        let Some(chain) = self.project.chains.get_mut(part.chain) else { return };
+        if chain.marks.contains(&Mark { step, kind: Marker::Cue }) {
+            return self.ok("a cue marker is there already");
+        }
+        chain.marks.push(Mark { step, kind: Marker::Cue });
+        self.dirty = true;
+        let name = chain.name.clone();
+        self.ok(format!("cue marker in chain {name} at cell {}", step as u64 / g + 1));
     }
 
     fn start_entry(&mut self, purpose: Purpose, text: String) {
@@ -339,7 +535,13 @@ impl App {
     fn entry_key(&mut self, code: u16, now: u64, out: &mut impl FnMut(u64, Event)) {
         let Some(entry) = self.entry.as_mut() else { return };
         let max = match entry.purpose {
-            Purpose::Name { .. } | Purpose::LoopName { .. } | Purpose::GroupName | Purpose::InstrumentName { .. } | Purpose::RigName => NAME_MAX,
+            Purpose::Name { .. }
+            | Purpose::LoopName { .. }
+            | Purpose::LoopRename
+            | Purpose::PageName { .. }
+            | Purpose::GroupName
+            | Purpose::InstrumentName { .. }
+            | Purpose::RigName => NAME_MAX,
             Purpose::InstrumentPort => 30,
             _ => ENTRY_MAX,
         };
@@ -372,47 +574,62 @@ impl App {
                     return self.err("name is empty");
                 }
                 let scale = self.project.playing_scale();
+                let tempo = self.project.tempo_milli();
+                let own = if how == NameHow::Rename { self.project.id_at(kind, at).unwrap_or(Id::NONE) } else { Id::NONE };
+                let taken = self.project.name_taken(kind, &name, own);
+                let pr = &mut self.project;
                 match how {
-                    NameHow::New => match kind {
-                        Kind::Pattern => self.project.patterns.put(at, Some(Pattern::new(&name, scale))),
-                        Kind::Chain => self.project.chains.put(at, Some(Chain { name: name.clone(), entries: Vec::new() })),
-                        Kind::Song => self.project.songs.put(at, Some(Song { name: name.clone(), scale, entries: Vec::new() })),
-                    },
+                    NameHow::New => {
+                        match kind {
+                            Kind::Pattern => {
+                                let length = pr.grid();
+                                pr.patterns.insert(at, Pattern { length, ..Pattern::new(&name, scale) })
+                            }
+                            Kind::Chain => pr.chains.insert(at, Chain::new(&name)),
+                            Kind::Song => pr.songs.insert(at, Song::new(&name, scale, tempo)),
+                        };
+                    }
                     NameHow::Rename => match kind {
                         Kind::Pattern => {
-                            if let Some(p) = self.project.patterns.get_mut(at) {
+                            if let Some(p) = pr.patterns.at_mut(at) {
                                 p.name = name.clone()
                             }
                         }
                         Kind::Chain => {
-                            if let Some(p) = self.project.chains.get_mut(at) {
+                            if let Some(p) = pr.chains.at_mut(at) {
                                 p.name = name.clone()
                             }
                         }
                         Kind::Song => {
-                            if let Some(p) = self.project.songs.get_mut(at) {
+                            if let Some(p) = pr.songs.at_mut(at) {
                                 p.name = name.clone()
                             }
                         }
                     },
-                    NameHow::Paste => match self.clip.clone() {
-                        Some(Clip::Pattern(mut p)) => {
-                            p.name = name.clone();
-                            self.project.patterns.put(at, Some(p))
-                        }
-                        Some(Clip::Chain(mut c)) => {
-                            c.name = name.clone();
-                            self.project.chains.put(at, Some(c))
-                        }
-                        Some(Clip::Song(mut s)) => {
-                            s.name = name.clone();
-                            self.project.songs.put(at, Some(s))
-                        }
-                        None => {}
-                    },
+                    NameHow::Paste => {
+                        match self.clip.clone() {
+                            Some(Clip::Pattern(mut p)) => {
+                                p.name = name.clone();
+                                pr.patterns.insert(at, p)
+                            }
+                            Some(Clip::Chain(mut c)) => {
+                                c.name = name.clone();
+                                pr.chains.insert(at, c)
+                            }
+                            Some(Clip::Song(mut s)) => {
+                                s.name = name.clone();
+                                pr.songs.insert(at, s)
+                            }
+                            None => Id::NONE,
+                        };
+                    }
                 }
                 self.dirty = true;
-                self.ok(format!("{} {at} {name}", kind.name()));
+                if taken {
+                    self.err(format!("name exists: another {} is called {name}", kind.name()));
+                } else {
+                    self.ok(format!("{} {name}", kind.name()));
+                }
             }
             Purpose::LoopName { group } => {
                 let name = clip_name(&text);
@@ -429,8 +646,9 @@ impl App {
                     })
                     .or_else(|| self.project.instruments.first().map(|i| i.name.clone()))
                     .unwrap_or_default();
+                let length = self.project.grid();
                 let Some(p) = self.project.patterns.get_mut(self.edit) else { return };
-                p.loops.push(Loop { group, ..Loop::new(&name, &dest) });
+                p.loops.push(Loop { group, length, ..Loop::new(&name, &dest) });
                 let at = LoopRow::Voice(p.loops.len() - 1);
                 let at = if group.is_some() { at } else { LoopRow::Loop(p.loops.len() - 1) };
                 self.dirty = true;
@@ -442,7 +660,7 @@ impl App {
                     return self.err("name is empty");
                 }
                 let Some(p) = self.project.patterns.get_mut(self.edit) else { return };
-                p.groups.push(Group { name });
+                p.groups.push(Group::new(&name));
                 let at = LoopRow::Group(p.groups.len() - 1);
                 self.dirty = true;
                 self.select_row_of(at);
@@ -516,20 +734,76 @@ impl App {
                 }
                 _ => self.err(format!("length 1..{STEPS}")),
             },
-            Purpose::PatternSwing | Purpose::LoopSwing => {
-                let follow = e.purpose == Purpose::LoopSwing && (text.is_empty() || text == "-");
+            Purpose::PatternSwing | Purpose::LoopSwing | Purpose::ChainSwing => {
+                let chain = e.purpose == Purpose::ChainSwing;
+                let follow = !chain && (text.is_empty() || text == "-");
                 let v = text.parse::<u8>().ok().filter(|v| (SWING_MIN..=SWING_MAX).contains(v));
                 if v.is_none() && !follow {
-                    return self.err(format!("swing {SWING_MIN}..{SWING_MAX}{}", if e.purpose == Purpose::LoopSwing { ", or - to follow the pattern" } else { "" }));
+                    let or = if chain { "" } else { ", or - to follow" };
+                    return self.err(format!("swing {SWING_MIN}..{SWING_MAX}{or}"));
                 }
-                if e.purpose == Purpose::LoopSwing {
-                    if let Some(l) = self.edited_loop_mut() {
-                        l.swing = v;
+                match e.purpose {
+                    Purpose::LoopSwing => {
+                        if let Some(l) = self.edited_loop_mut() {
+                            l.swing = v;
+                        }
                     }
-                } else if let Some(p) = self.project.patterns.get_mut(self.edit) {
-                    p.swing = v.unwrap_or(SWING_MIN);
+                    Purpose::PatternSwing => {
+                        if let Some(p) = self.project.patterns.get_mut(self.edit) {
+                            p.swing = v;
+                        }
+                    }
+                    _ => {
+                        if let Some(c) = self.project.chains.get_mut(self.edit) {
+                            c.swing = v.unwrap_or(SWING_MIN);
+                        }
+                    }
                 }
                 self.dirty = true;
+            }
+            Purpose::PageName { kind } => {
+                let name = clip_name(&text);
+                if name.is_empty() {
+                    return self.err("name is empty");
+                }
+                let page = self.cursor[kind_index(kind)].page as usize;
+                let p = match kind {
+                    Kind::Pattern => self.project.patterns.pages.get_mut(page).map(|p| &mut p.name),
+                    Kind::Chain => self.project.chains.pages.get_mut(page).map(|p| &mut p.name),
+                    Kind::Song => self.project.songs.pages.get_mut(page).map(|p| &mut p.name),
+                };
+                if let Some(n) = p {
+                    *n = name;
+                    self.dirty = true;
+                }
+            }
+            Purpose::LoopRename => {
+                let name = clip_name(&text);
+                if name.is_empty() {
+                    return self.err("name is empty");
+                }
+                if let Some(l) = self.edited_loop_mut() {
+                    l.name = name;
+                    self.dirty = true;
+                }
+            }
+            Purpose::LoopNote => {
+                let degrees = self.edited_pattern().map_or(12, |p| p.home.len()) as i16;
+                let mut it = text.split_whitespace().map(|x| x.parse::<i16>());
+                let (d, o) = match (it.next(), it.next(), it.next()) {
+                    (Some(Ok(d)), None, None) => (d, 0),
+                    (Some(Ok(d)), Some(Ok(o)), None) => (d, o),
+                    _ => (0, 0),
+                };
+                if !(1..=degrees).contains(&d) || !(OCTAVE_MIN..=OCTAVE_MAX).contains(&o) {
+                    return self.err(format!("degree 1..{degrees}, then an octave {OCTAVE_MIN}..{OCTAVE_MAX} if wanted"));
+                }
+                if let Some(l) = self.edited_loop_mut() {
+                    l.degree.default = d;
+                    l.octave.default = o;
+                    l.drum.default = -1;
+                    self.dirty = true;
+                }
             }
             Purpose::ModRate => match Rate::parse(&text) {
                 Some(r) => self.with_mod(|m| m.rate = r),
@@ -543,11 +817,48 @@ impl App {
                 }
                 _ => self.err("enter -1..1"),
             },
-            Purpose::Tempo => match text.replace(',', ".").parse::<f64>() {
+            Purpose::SongGrid => match text.parse::<u8>() {
+                Ok(n) if (1..=STEPS as u8).contains(&n) => {
+                    if let Some(s) = self.project.songs.get_mut(self.edit) {
+                        s.grid = n;
+                        self.dirty = true;
+                    }
+                }
+                _ => self.err(format!("grid 1..{STEPS} steps")),
+            },
+            Purpose::BlockStart | Purpose::BlockOffset | Purpose::BlockPause | Purpose::MarkStep => {
+                let Ok(n) = text.parse::<u32>() else { return self.err("enter a number") };
+                let g = self.cell_steps() as u32;
+                let idx = self.cursor_block();
+                let block = idx.and_then(|i| self.edited_chain().map(|c| c.blocks[i]));
+                match (e.purpose, block) {
+                    (Purpose::BlockStart, Some(_)) if n >= 1 => self.with_block(|b| b.start = n - 1),
+                    (Purpose::BlockOffset, Some(_)) if n < g => self.with_block(|b| b.start = b.start / g * g + n),
+                    (Purpose::BlockPause, Some(b)) => {
+                        let from = self.block_before(b).unwrap_or(0) as u32;
+                        self.with_block(|b| b.start = from + n);
+                    }
+                    (Purpose::MarkStep, _) if n >= 1 => {
+                        let Some(i) = self.cursor_mark() else { return };
+                        if let Some(c) = self.project.chains.get_mut(self.edit) {
+                            c.marks[i].step = n - 1;
+                            self.dirty = true;
+                        }
+                    }
+                    (Purpose::BlockOffset, _) => self.err(format!("offset 0..{}", g - 1)),
+                    _ => self.err("a step from 1"),
+                }
+                // The cursor follows the block it changed.
+                if let Some(b) = idx.and_then(|i| self.edited_chain().and_then(|c| c.blocks.get(i).copied())) {
+                    self.chain_cell = (b.start as u64 / self.cell_steps()) as usize;
+                }
+            }
+            Purpose::SongTempo => match text.replace(',', ".").parse::<f64>() {
                 Ok(b) if (20.0..=300.0).contains(&b) => {
-                    self.project.tempo_milli = (b * 1000.0).round() as u32;
-                    self.seq.set_tempo(self.project.tempo_milli);
-                    self.dirty = true;
+                    if let Some(s) = self.project.songs.get_mut(self.edit) {
+                        s.tempo_milli = (b * 1000.0).round() as u32;
+                        self.dirty = true;
+                    }
                 }
                 _ => self.err("tempo 20..300 BPM"),
             },
@@ -574,28 +885,43 @@ impl App {
                 self.view = View::Routing;
                 self.list_sel = 0;
             }
-            Some(5) => {
-                let t = format!("{}", self.project.tempo_milli as f64 / 1000.0);
-                self.start_entry(Purpose::Tempo, t);
-            }
             _ => {}
         }
     }
 
     fn open_manager(&mut self, k: Kind) {
         self.view = View::Manager(k);
+        self.page_line = false;
         self.message.clear();
     }
 
     fn manager_key(&mut self, k: Kind, code: u16) {
         let ki = kind_index(k);
         let at = self.cursor[ki];
-        let filled = self.project.name_of(k, at).is_some();
+        let filled = self.project.name_at(k, at).is_some();
         let pages = self.project.page_count(k) as u16;
         let (row, col) = (at.slot / 8, at.slot % 8);
         let move_to = |r: u8, c: u8| SlotRef { page: at.page, slot: r * 8 + c };
+        if self.page_line {
+            // The page line: Left/Right turn pages, Return renames, Down goes back to the grid.
+            match code {
+                keys::DOWN => self.page_line = false,
+                keys::LEFT if at.page > 0 => self.cursor[ki].page -= 1,
+                keys::RIGHT if at.page + 1 < pages => self.cursor[ki].page += 1,
+                keys::ENTER | keys::KP_ENTER => {
+                    let name = self.project.page_name(k, at.page as usize).to_string();
+                    self.start_entry(Purpose::PageName { kind: k }, name);
+                }
+                _ => match keys::fkey(code) {
+                    f @ Some(9 | 10) => self.manager_fkey(k, at, filled, f),
+                    _ => {}
+                },
+            }
+            return;
+        }
         match code {
-            keys::UP if row > 0 => self.cursor[ki] = move_to(row - 1, col),
+            keys::UP if row == 0 => self.page_line = true,
+            keys::UP => self.cursor[ki] = move_to(row - 1, col),
             keys::DOWN if row < 7 => self.cursor[ki] = move_to(row + 1, col),
             keys::LEFT if col > 0 => self.cursor[ki] = move_to(row, col - 1),
             keys::RIGHT if col < 7 => self.cursor[ki] = move_to(row, col + 1),
@@ -603,12 +929,11 @@ impl App {
             keys::PAGE_DOWN if at.page + 1 < pages => self.cursor[ki].page += 1,
             keys::CIRCUMFLEX if filled => self.open_editor(k, at),
             keys::DELETE => {
-                if !filled {
-                    return;
-                }
-                let users = self.project.users(k, at);
+                let Some(id) = self.project.id_at(k, at) else { return };
+                let name = self.project.name_of(k, id).unwrap_or("").to_string();
+                let users = self.project.users(k, id);
                 if !users.is_empty() {
-                    self.err(format!("cannot delete {at}: still used"));
+                    self.err(format!("cannot delete {name}: still used"));
                     self.blockers = users;
                     return;
                 }
@@ -618,7 +943,7 @@ impl App {
                     Kind::Song => self.project.songs.put(at, None),
                 }
                 self.dirty = true;
-                self.ok(format!("deleted {at}"));
+                self.ok(format!("deleted {name}"));
             }
             _ => self.manager_fkey(k, at, filled, keys::fkey(code)),
         }
@@ -627,7 +952,7 @@ impl App {
     fn manager_fkey(&mut self, k: Kind, at: SlotRef, filled: bool, f: Option<u8>) {
         match f {
             Some(1) => {
-                let (how, text) = match self.project.name_of(k, at) {
+                let (how, text) = match self.project.name_at(k, at) {
                     Some(n) => (NameHow::Rename, n.to_string()),
                     None => (NameHow::New, String::new()),
                 };
@@ -635,15 +960,15 @@ impl App {
             }
             Some(2) if filled => {
                 self.clip = match k {
-                    Kind::Pattern => self.project.patterns.get(at).cloned().map(Clip::Pattern),
-                    Kind::Chain => self.project.chains.get(at).cloned().map(Clip::Chain),
-                    Kind::Song => self.project.songs.get(at).cloned().map(Clip::Song),
+                    Kind::Pattern => self.project.patterns.at(at).cloned().map(Clip::Pattern),
+                    Kind::Chain => self.project.chains.at(at).cloned().map(Clip::Chain),
+                    Kind::Song => self.project.songs.at(at).cloned().map(Clip::Song),
                 };
-                self.ok(format!("copied {at}"));
+                self.ok(format!("copied {}", self.project.name_at(k, at).unwrap_or("")));
             }
             Some(3) => match &self.clip {
                 Some(c) if c.kind() != k => self.err(format!("clipboard holds a {}", c.kind().name())),
-                Some(_) if filled => self.err(format!("{at} is not empty")),
+                Some(_) if filled => self.err("the slot is not empty"),
                 Some(c) => {
                     let name = next_name(c.name());
                     self.start_entry(Purpose::Name { kind: k, at, how: NameHow::Paste }, name);
@@ -652,26 +977,32 @@ impl App {
             },
             Some(4) if filled => {
                 let f = self.project.focus;
+                let Some(id) = self.project.id_at(k, at) else { return };
                 let added = match k {
-                    Kind::Pattern => self.project.chains.get_mut(f.chain).map(|c| c.entries.push(at)).is_some(),
-                    Kind::Chain => self.project.songs.get_mut(f.song).map(|s| s.entries.push(at)).is_some(),
+                    Kind::Pattern => {
+                        let has = self.project.chains.get(f.chain).is_some();
+                        self.project.append_block(f.chain, id);
+                        has
+                    }
+                    Kind::Chain => self.project.songs.get_mut(f.song).map(|s| s.entries.push(id)).is_some(),
                     Kind::Song => {
-                        self.project.setlist.push(at);
+                        self.project.setlist.push(id);
                         true
                     }
                 };
                 if added {
                     self.dirty = true;
-                    self.ok(format!("appended {at}"));
+                    self.ok(format!("appended {}", self.project.name_of(k, id).unwrap_or("")));
                 } else {
                     self.err("no parent in focus");
                 }
             }
             Some(5) if filled => {
+                let Some(id) = self.project.id_at(k, at) else { return };
                 match k {
-                    Kind::Pattern => self.project.focus.pattern = at,
-                    Kind::Chain => self.project.focus.chain = at,
-                    Kind::Song => self.project.focus.song = at,
+                    Kind::Pattern => self.project.focus.pattern = id,
+                    Kind::Chain => self.project.focus.chain = id,
+                    Kind::Song => self.project.focus.song = id,
                 }
                 self.dirty = true;
             }
@@ -685,7 +1016,7 @@ impl App {
             }
             Some(7) => {
                 if filled {
-                    self.err(format!("{at} is not empty"));
+                    self.err("the slot is not empty");
                 } else {
                     self.view = View::Library(k);
                     self.list_sel = 0;
@@ -718,7 +1049,7 @@ impl App {
                     Kind::Chain => drop(self.project.chains.pages.remove(p)),
                     Kind::Song => drop(self.project.songs.pages.remove(p)),
                 }
-                self.shift_refs_after_page_delete(k, at.page);
+                self.shift_cursor_after_page_delete(k, at.page);
                 self.cursor[kind_index(k)] = SlotRef { page: at.page - 1, slot: 0 };
                 self.dirty = true;
             }
@@ -727,8 +1058,10 @@ impl App {
     }
 
     fn open_editor(&mut self, k: Kind, at: SlotRef) {
-        self.edit = at;
+        self.edit = self.project.id_at(k, at).unwrap_or(Id::NONE);
         self.list_sel = 0;
+        self.chain_cell = 0;
+        self.chain_row = 0;
         self.view = match k {
             Kind::Pattern => View::Loops,
             Kind::Chain => View::Chain,
@@ -739,40 +1072,13 @@ impl App {
         }
     }
 
-    /// Pages after a deleted one move down by one; references and focus follow.
-    fn shift_refs_after_page_delete(&mut self, k: Kind, page: u16) {
-        let fix = |r: &mut SlotRef| {
-            if r.page > page {
-                r.page -= 1;
-            }
-        };
-        let pr = &mut self.project;
-        match k {
-            Kind::Pattern => {
-                for page in &mut pr.chains.pages {
-                    for c in page.slots.iter_mut().flatten() {
-                        c.entries.iter_mut().for_each(fix);
-                    }
-                }
-                fix(&mut pr.focus.pattern);
-            }
-            Kind::Chain => {
-                for page in &mut pr.songs.pages {
-                    for s in page.slots.iter_mut().flatten() {
-                        s.entries.iter_mut().for_each(fix);
-                    }
-                }
-                fix(&mut pr.focus.chain);
-            }
-            Kind::Song => {
-                pr.setlist.iter_mut().for_each(fix);
-                fix(&mut pr.focus.song);
-            }
+    /// Pages after a deleted one move down by one; references hold IDs, so only the cursor
+    /// follows.
+    fn shift_cursor_after_page_delete(&mut self, k: Kind, page: u16) {
+        let c = &mut self.cursor[kind_index(k)];
+        if c.page > page {
+            c.page -= 1;
         }
-        for c in self.cursor.iter_mut() {
-            fix(c);
-        }
-        fix(&mut self.edit);
     }
 
     fn library_key(&mut self, k: Kind, code: u16) {
@@ -793,10 +1099,14 @@ impl App {
         let Some(t) = self.library.resolve(pick) else { return };
         let at = self.cursor[kind_index(k)];
         let name = t.name().to_string();
+        let taken = self.project.name_taken(k, &name, Id::NONE);
         library::import(&mut self.project, t, at);
         self.dirty = true;
         self.view = View::Manager(k);
-        self.ok(format!("opened {name} into {at}"));
+        if taken {
+            return self.err(format!("opened {name}; name exists: another {} is called {name}", k.name()));
+        }
+        self.ok(format!("opened {name}"));
     }
 
     fn loop_rows(&self) -> Vec<LoopRow> {
@@ -822,10 +1132,6 @@ impl App {
         let Some(p) = self.edited_pattern() else { return };
         let n = p.loops.len();
         let row = p.rows().get(self.loop_row).copied();
-        let lp = match row {
-            Some(LoopRow::Loop(i) | LoopRow::Voice(i)) => Some(i),
-            _ => None,
-        };
         let group = match row {
             Some(LoopRow::Group(g)) => Some(g as u8),
             Some(LoopRow::Voice(i)) => p.loops[i].group,
@@ -856,63 +1162,47 @@ impl App {
                     self.start_entry(Purpose::LoopName { group }, format!("{stem}{}", n + 1));
                 }
                 Some(2) => self.delete_row(row),
-                Some(3) if lp.is_some() => {
-                    let l = self.edited_loop().map_or(16, |l| l.length);
-                    self.start_entry(Purpose::LoopLength, l.to_string());
-                }
-                Some(4) if lp.is_some() => {
-                    let names: Vec<String> = self.project.instruments.iter().map(|i| i.name.clone()).collect();
-                    if let Some(l) = self.edited_loop_mut() {
-                        let i = names.iter().position(|x| *x == l.dest).map_or(0, |i| (i + 1) % names.len().max(1));
-                        if let Some(d) = names.get(i) {
-                            l.dest = d.clone();
-                        }
-                        self.dirty = true;
-                    }
-                }
-                Some(5) => {
-                    let l = self.edited_pattern().map_or(16, |p| p.length);
-                    self.start_entry(Purpose::PatternLength, l.to_string());
-                }
-                Some(6) if lp.is_some() => {
-                    self.view = View::Mods;
-                    self.list_sel = 0;
-                }
-                Some(7) if lp.is_some() => {
-                    let t = self.edited_loop().and_then(|l| l.swing).map_or("-".into(), |s| s.to_string());
-                    self.start_entry(Purpose::LoopSwing, t);
-                }
-                Some(8) => {
-                    let t = self.edited_pattern().map_or(SWING_MIN, |p| p.swing).to_string();
-                    self.start_entry(Purpose::PatternSwing, t);
-                }
-                Some(9) => self.start_entry(Purpose::GroupName, format!("group{}", groups + 1)),
-                Some(10) if matches!(row, Some(LoopRow::Voice(_))) => {
-                    let t = self.edited_loop().and_then(|l| l.choke).map_or("-".into(), |c| c.to_string());
-                    self.start_entry(Purpose::Choke, t);
-                }
-                Some(10) => self.err("choke is for voices of a group"),
-                Some(11) => match lp {
-                    Some(i) => {
-                        // none -> first group -> ... -> last group -> none. Choke numbers belong
-                        // to a group, so a move clears it.
-                        let next = match group {
-                            None if groups > 0 => Some(0),
-                            Some(g) if (g as usize) + 1 < groups => Some(g + 1),
-                            _ => None,
-                        };
-                        if let Some(l) = self.edited_loop_mut() {
-                            l.group = next;
-                            l.choke = None;
-                        }
-                        self.dirty = true;
-                        let want = if next.is_some() { LoopRow::Voice(i) } else { LoopRow::Loop(i) };
-                        self.select_row_of(want);
-                    }
-                    None => self.err("select a loop or voice to move it between groups"),
+                Some(3) => self.start_entry(Purpose::GroupName, format!("group{}", groups + 1)),
+                Some(4) => match row {
+                    Some(LoopRow::Loop(_) | LoopRow::Voice(_)) => self.move_group(),
+                    _ => self.err("select a loop or voice to move it between groups"),
                 },
+                Some(f @ (7 | 8)) => self.toggle_mix(row, f == 8),
                 _ => {}
             },
+        }
+    }
+
+    /// Mute (F7) or solo (F8) of a loop, a voice, or a whole group. Live state: not saved.
+    fn toggle_mix(&mut self, row: Option<LoopRow>, solo: bool) {
+        let Some(p) = self.project.patterns.get_mut(self.edit) else { return };
+        let flag = match row {
+            Some(LoopRow::Loop(i) | LoopRow::Voice(i)) => p.loops.get_mut(i).map(|l| if solo { &mut l.solo } else { &mut l.mute }),
+            Some(LoopRow::Group(g)) => p.groups.get_mut(g).map(|g| if solo { &mut g.solo } else { &mut g.mute }),
+            None => None,
+        };
+        if let Some(f) = flag {
+            *f = !*f;
+        }
+    }
+
+    /// Moves the edited loop on: none -> first group -> ... -> last group -> none. Choke
+    /// numbers belong to a group, so a move clears it.
+    fn move_group(&mut self) {
+        let groups = self.edited_pattern().map_or(0, |p| p.groups.len());
+        let i = self.loop_sel;
+        let Some(l) = self.edited_loop_mut() else { return };
+        let next = match l.group {
+            None if groups > 0 => Some(0),
+            Some(g) if (g as usize) + 1 < groups => Some(g + 1),
+            _ => None,
+        };
+        l.group = next;
+        l.choke = None;
+        self.dirty = true;
+        self.select_row_of(if next.is_some() { LoopRow::Voice(i) } else { LoopRow::Loop(i) });
+        if self.view == View::Group && next.is_none() {
+            self.view = View::Step;
         }
     }
 
@@ -943,30 +1233,6 @@ impl App {
             _ => match keys::fkey(code) {
                 Some(1) => self.start_entry(Purpose::InstrumentName { rename: false }, format!("inst{}", n + 1)),
                 Some(2) if has => self.delete_instrument(),
-                Some(3) if has => {
-                    let t = self.project.instruments[self.list_sel].name.clone();
-                    self.start_entry(Purpose::InstrumentName { rename: true }, t);
-                }
-                Some(4) if has => {
-                    // Cycles the ports that exist, stored without ALSA's changing numbers.
-                    let mut names: Vec<&str> = self.ports.iter().map(|p| stable_name(p)).collect();
-                    names.dedup();
-                    let inst = &mut self.project.instruments[self.list_sel];
-                    if names.is_empty() {
-                        return self.err("no output ports found");
-                    }
-                    let i = names.iter().position(|x| *x == inst.port).map_or(0, |i| (i + 1) % names.len());
-                    inst.port = names[i].to_string();
-                    self.dirty = true;
-                }
-                Some(5) if has => {
-                    let t = self.project.instruments[self.list_sel].port.clone();
-                    self.start_entry(Purpose::InstrumentPort, t);
-                }
-                Some(6) if has => {
-                    let t = self.project.instruments[self.list_sel].channel.to_string();
-                    self.start_entry(Purpose::InstrumentChannel, t);
-                }
                 Some(7) => self.start_entry(Purpose::RigName, String::new()),
                 Some(8) => {
                     self.view = View::Rigs;
@@ -975,6 +1241,20 @@ impl App {
                 _ => {}
             },
         }
+    }
+
+    /// Cycles the selected instrument through the ports that exist, stored without ALSA's
+    /// changing numbers.
+    fn cycle_port(&mut self) {
+        let mut names: Vec<&str> = self.ports.iter().map(|p| stable_name(p)).collect();
+        names.dedup();
+        let Some(inst) = self.project.instruments.get_mut(self.list_sel) else { return };
+        if names.is_empty() {
+            return self.err("no output ports found");
+        }
+        let i = names.iter().position(|x| *x == inst.port).map_or(0, |i| (i + 1) % names.len());
+        inst.port = names[i].to_string();
+        self.dirty = true;
     }
 
     /// Loops sending to a deleted instrument stay silent until routed again.
@@ -1064,36 +1344,497 @@ impl App {
         }
     }
 
+    /// The song's chain list: F1 adds after the cursor, F2/F3 move, F4 repeats.
     fn list_key(&mut self, code: u16) {
-        let n = match self.view {
-            View::Chain => self.project.chains.get(self.edit).map_or(0, |c| c.entries.len()),
-            _ => self.project.songs.get(self.edit).map_or(0, |s| s.entries.len()),
-        };
+        let n = self.project.songs.get(self.edit).map_or(0, |s| s.entries.len());
+        let i = self.list_sel;
         match code {
-            keys::UP => self.list_sel = self.list_sel.saturating_sub(1),
-            keys::DOWN if self.list_sel + 1 < n => self.list_sel += 1,
-            keys::DELETE if self.list_sel < n => {
-                let i = self.list_sel;
-                match self.view {
-                    View::Chain => drop(self.project.chains.get_mut(self.edit).map(|c| c.entries.remove(i))),
-                    _ => drop(self.project.songs.get_mut(self.edit).map(|s| s.entries.remove(i))),
+            keys::UP => self.list_sel = i.saturating_sub(1),
+            keys::DOWN if i + 1 < n => self.list_sel += 1,
+            keys::DELETE if i < n => {
+                if let Some(s) = self.project.songs.get_mut(self.edit) {
+                    s.entries.remove(i);
                 }
                 self.list_sel = i.min(n.saturating_sub(2));
                 self.dirty = true;
             }
-            _ if self.view == View::Song => {
-                let Some(s) = self.project.songs.get_mut(self.edit) else { return };
-                match keys::fkey(code) {
-                    Some(1) => s.scale.root = (s.scale.root + 1) % 12,
-                    Some(2) => {
-                        let i = ScaleKind::ALL.iter().position(|k| *k == s.scale.kind).unwrap_or(0);
-                        s.scale.kind = ScaleKind::ALL[(i + 1) % ScaleKind::ALL.len()];
+            _ => match keys::fkey(code) {
+                Some(1) => self.open_browse(),
+                Some(f @ 2..=4) => {
+                    if let Some(to) = self.project.songs.get_mut(self.edit).and_then(|s| move_entry(&mut s.entries, i, f)) {
+                        self.list_sel = to;
+                        self.dirty = true;
                     }
-                    _ => return,
+                }
+                _ => {}
+            },
+        }
+    }
+
+    // ---------------------------------------------------------------- chain timeline
+
+    fn edited_chain(&self) -> Option<&Chain> {
+        self.project.chains.get(self.edit)
+    }
+
+    /// Steps per cell on the chain screen: the grid of the song in focus.
+    fn cell_steps(&self) -> u64 {
+        self.project.grid().max(1) as u64
+    }
+
+    /// The chain screen's rows: the pattern pages the chain uses.
+    fn chain_rows(&self) -> Vec<u16> {
+        self.edited_chain().map_or(Vec::new(), |c| self.project.chain_rows(c))
+    }
+
+    /// The block under the cursor: on the cursor's row, covering the cursor's cell, the one
+    /// that starts last.
+    fn cursor_block(&self) -> Option<usize> {
+        let c = self.edited_chain()?;
+        let row = *self.chain_rows().get(self.chain_row)?;
+        let g = self.cell_steps();
+        let (from, to) = (self.chain_cell as u64 * g, (self.chain_cell as u64 + 1) * g);
+        c.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| self.project.page_of(b.pattern) == Some(row))
+            .filter(|(_, b)| (b.start as u64) < to && b.start as u64 + self.project.pattern_len(b.pattern) > from)
+            .max_by_key(|(i, b)| (b.start, *i))
+            .map(|(i, _)| i)
+    }
+
+    /// The marker inside the cursor's cell.
+    fn cursor_mark(&self) -> Option<usize> {
+        let g = self.cell_steps();
+        let cell = self.chain_cell as u64;
+        self.edited_chain()?.marks.iter().position(|m| m.step as u64 / g == cell)
+    }
+
+    fn chain_cells(&self) -> usize {
+        let len = self.edited_chain().map_or(0, |c| self.project.chain_len(c));
+        len.div_ceil(self.cell_steps()) as usize
+    }
+
+    /// The chain screen: arrows move the cursor by cell and row, Shift + Left/Right move the
+    /// block under it by one cell, F1 adds, F4 repeats, Del removes, F5..F7 set or clear a
+    /// marker on the cell's grid line.
+    fn chain_key(&mut self, code: u16) {
+        let rows = self.chain_rows().len();
+        let g = self.cell_steps();
+        match code {
+            keys::LEFT | keys::RIGHT if self.shift => {
+                let Some(i) = self.cursor_block() else { return self.err("no block under the cursor") };
+                let Some(c) = self.project.chains.get_mut(self.edit) else { return };
+                let b = &mut c.blocks[i];
+                if code == keys::LEFT {
+                    b.start = b.start.saturating_sub(g as u32);
+                    self.chain_cell = self.chain_cell.saturating_sub(1);
+                } else {
+                    b.start += g as u32;
+                    self.chain_cell += 1;
                 }
                 self.dirty = true;
             }
+            keys::LEFT => self.chain_cell = self.chain_cell.saturating_sub(1),
+            keys::RIGHT => self.chain_cell = (self.chain_cell + 1).min(self.chain_cells()),
+            keys::UP => self.chain_row = self.chain_row.saturating_sub(1),
+            keys::DOWN if self.chain_row + 1 < rows => self.chain_row += 1,
+            keys::DELETE => {
+                let Some(i) = self.cursor_block() else { return };
+                if let Some(c) = self.project.chains.get_mut(self.edit) {
+                    c.blocks.remove(i);
+                    self.dirty = true;
+                }
+                self.chain_row = self.chain_row.min(self.chain_rows().len().saturating_sub(1));
+            }
+            _ => match keys::fkey(code) {
+                Some(1) => self.open_browse(),
+                Some(4) => {
+                    let Some(b) = self.cursor_block().and_then(|i| self.edited_chain().map(|c| c.blocks[i])) else { return };
+                    let end = b.start as u64 + self.project.pattern_len(b.pattern);
+                    self.project.place_block(self.edit, b.pattern, end);
+                    self.chain_cell = (end / g) as usize;
+                    self.dirty = true;
+                }
+                Some(f @ 5..=7) => {
+                    let kind = [Marker::LoopIn, Marker::LoopOut, Marker::Cue][f as usize - 5];
+                    let step = (self.chain_cell as u64 * g) as u32;
+                    let Some(c) = self.project.chains.get_mut(self.edit) else { return };
+                    // The key sets the marker on the cell's line, or takes away the one there.
+                    match c.marks.iter().position(|m| m.kind == kind && m.step == step) {
+                        Some(i) => {
+                            c.marks.remove(i);
+                        }
+                        None => c.marks.push(Mark { step, kind }),
+                    }
+                    self.dirty = true;
+                }
+                _ => {}
+            },
+        }
+    }
+
+    // ---------------------------------------------------------------- add browser
+
+    fn open_browse(&mut self) {
+        self.browse = Some(Browse { folder: None, page: None, sel: 0 });
+    }
+
+    /// What the add browser offers: patterns for a chain, chains for a song.
+    fn browse_kind(&self) -> Kind {
+        if self.view == View::Chain { Kind::Pattern } else { Kind::Chain }
+    }
+
+    /// The browser's rows: the project's own pages, then import folders; a folder's pages;
+    /// or the elements of one page.
+    fn browse_rows(&self, b: &Browse) -> Vec<(String, BrowseRow)> {
+        let k = self.browse_kind();
+        if let Some(page) = b.page {
+            return (0..SLOTS as u8)
+                .filter_map(|slot| {
+                    let r = SlotRef { page: page as u16, slot };
+                    Some((self.project.name_at(k, r)?.to_string(), BrowseRow::Element(self.project.id_at(k, r)?)))
+                })
+                .collect();
+        }
+        let pages = 0..self.project.page_count(k);
+        let in_folder = |p: &usize, f: &str| self.project.page_folder(k, *p) == f;
+        match &b.folder {
+            Some(f) => pages.filter(|p| in_folder(p, f)).map(|p| (self.project.page_name(k, p).to_string(), BrowseRow::Page(p))).collect(),
+            None => {
+                let mut rows: Vec<(String, BrowseRow)> =
+                    pages.clone().filter(|p| in_folder(p, "")).map(|p| (self.project.page_name(k, p).to_string(), BrowseRow::Page(p))).collect();
+                let mut folders: Vec<String> = Vec::new();
+                for p in pages {
+                    let f = self.project.page_folder(k, p);
+                    if !f.is_empty() && !folders.iter().any(|x| x == f) {
+                        folders.push(f.to_string());
+                    }
+                }
+                rows.extend(folders.into_iter().map(|f| (format!("{f}/"), BrowseRow::Folder(f))));
+                rows
+            }
+        }
+    }
+
+    /// Up/Down select, Return enters a folder or page; on an element Return adds it (on a
+    /// chain: at the cursor's cell), Tab adds it after the last block on its row.
+    fn browse_key(&mut self, code: u16) {
+        let Some(mut b) = self.browse.clone() else { return };
+        let rows = self.browse_rows(&b);
+        let picked = rows.get(b.sel).map(|(_, r)| r.clone());
+        match (code, picked) {
+            (keys::UP, _) => b.sel = b.sel.saturating_sub(1),
+            (keys::DOWN, _) if b.sel + 1 < rows.len() => b.sel += 1,
+            (keys::ENTER | keys::KP_ENTER, Some(BrowseRow::Folder(f))) => b = Browse { folder: Some(f), page: None, sel: 0 },
+            (keys::ENTER | keys::KP_ENTER, Some(BrowseRow::Page(p))) => b = Browse { page: Some(p), sel: 0, ..b },
+            (keys::ENTER | keys::KP_ENTER, Some(BrowseRow::Element(id))) => {
+                self.browse = None;
+                return self.insert_entry(id, false);
+            }
+            (keys::TAB, Some(BrowseRow::Element(id))) if self.view == View::Chain => {
+                self.browse = None;
+                return self.insert_entry(id, true);
+            }
             _ => {}
+        }
+        self.browse = Some(b);
+    }
+
+    /// Esc in the browser: back one level, closed from the top.
+    fn browse_back(&mut self) {
+        let k = self.browse_kind();
+        self.browse = match self.browse.take() {
+            Some(Browse { folder, page: Some(p), .. }) => {
+                let f = folder.clone().unwrap_or_default();
+                let sel = (0..p).filter(|x| self.project.page_folder(k, *x) == f).count();
+                Some(Browse { folder, page: None, sel })
+            }
+            Some(Browse { folder: Some(_), .. }) => Some(Browse { folder: None, page: None, sel: 0 }),
+            _ => None,
+        };
+    }
+
+    /// Puts a pattern on the chain (at the cursor's cell, or after the last block on its
+    /// row), or a chain into the song after the list cursor.
+    fn insert_entry(&mut self, id: Id, after_last: bool) {
+        if self.view == View::Chain {
+            if after_last {
+                self.project.append_block(self.edit, id);
+            } else {
+                let at = self.chain_cell as u64 * self.cell_steps();
+                self.project.place_block(self.edit, id, at);
+            }
+            // The cursor goes to the new block.
+            if let Some(b) = self.edited_chain().and_then(|c| c.blocks.last().copied()) {
+                self.chain_cell = (b.start as u64 / self.cell_steps()) as usize;
+                let page = self.project.page_of(b.pattern);
+                self.chain_row = self.chain_rows().iter().position(|r| Some(*r) == page).unwrap_or(0);
+            }
+            self.dirty = true;
+            return;
+        }
+        let sel = self.list_sel;
+        let after = |n: usize| if n == 0 { 0 } else { (sel + 1).min(n) };
+        if let Some(s) = self.project.songs.get_mut(self.edit) {
+            let at = after(s.entries.len());
+            s.entries.insert(at, id);
+            self.list_sel = at;
+            self.dirty = true;
+        }
+    }
+
+    // ---------------------------------------------------------------- settings boxes
+
+    /// The fields of the settings box on the current screen; empty where there is none.
+    fn settings(&self) -> Vec<Setting> {
+        use Setting::*;
+        match self.view {
+            View::Home => vec![Mode],
+            View::Song => vec![Name(Kind::Song), Tempo, Root, Scale, Grid],
+            View::Chain => {
+                let mut v = vec![Name(Kind::Chain), ChainSwing];
+                if self.cursor_block().is_some() {
+                    v.extend([BlockStart, BlockOffset, BlockSnapEnd, BlockPause]);
+                }
+                if self.cursor_mark().is_some() {
+                    v.push(MarkStep);
+                }
+                v
+            }
+            View::Loops => vec![Name(Kind::Pattern), PatternLength, PatternSwing, HomeRoot, HomeScale],
+            View::Step | View::Group if self.edited_loop().is_some() => {
+                let mut v = vec![LoopName, Dest, LoopLength, LoopSwing, Group];
+                if self.edited_group().is_some() {
+                    v.push(Choke);
+                }
+                v.extend([Note, Mods]);
+                v
+            }
+            View::Routing if self.list_sel < self.project.instruments.len() => vec![InstName, Port, PortTyped, Channel],
+            _ => Vec::new(),
+        }
+    }
+
+    fn settings_title(&self) -> String {
+        match self.view {
+            View::Home => "project".into(),
+            View::Song => format!("song {}", self.project.name_of(Kind::Song, self.edit).unwrap_or("")),
+            View::Chain => format!("chain {}", self.project.name_of(Kind::Chain, self.edit).unwrap_or("")),
+            View::Loops => format!("pattern {}", self.project.name_of(Kind::Pattern, self.edit).unwrap_or("")),
+            View::Step | View::Group => format!("loop {}", self.edited_loop().map_or("", |l| l.name.as_str())),
+            _ => self.project.instruments.get(self.list_sel).map_or(String::new(), |i| format!("instrument {}", i.name)),
+        }
+    }
+
+    /// F12 opens or closes the box; inside it Up/Down pick a field and Return changes it.
+    fn settings_key(&mut self, code: u16) {
+        let n = self.settings().len();
+        let Some(sel) = self.settings else {
+            if n > 0 {
+                self.settings = Some(0);
+                self.drawer_until = 0;
+            }
+            return;
+        };
+        match code {
+            keys::UP => self.settings = Some(sel.saturating_sub(1)),
+            keys::DOWN => self.settings = Some((sel + 1).min(n.saturating_sub(1))),
+            keys::ENTER | keys::KP_ENTER => {
+                if let Some(s) = self.settings().get(sel).copied() {
+                    self.change_setting(s);
+                }
+            }
+            _ if keys::fkey(code) == Some(12) => self.settings = None,
+            _ => {}
+        }
+        // Fields can come and go (a loop moved out of its group loses choke).
+        let n = self.settings().len();
+        self.settings = self.settings.filter(|_| n > 0).map(|s| s.min(n - 1));
+    }
+
+    fn setting_value(&self, s: Setting) -> String {
+        let pr = &self.project;
+        let song = pr.songs.get(self.edit);
+        let pat = self.edited_pattern();
+        let lp = self.edited_loop();
+        let inst = pr.instruments.get(self.list_sel);
+        let or_dash = |v: Option<String>| v.unwrap_or_else(|| "-".into());
+        match s {
+            Setting::Mode => "compose".into(),
+            Setting::Name(k) => pr.name_of(k, self.edit).unwrap_or("").into(),
+            Setting::Tempo => or_dash(song.map(|s| format!("{:.1} BPM", s.tempo_milli as f64 / 1000.0))),
+            Setting::Root => or_dash(song.map(|s| NOTE_NAMES[s.scale.root as usize % 12].into())),
+            Setting::Scale => or_dash(song.map(|s| s.scale.kind.name().into())),
+            Setting::ChainSwing => or_dash(pr.chains.get(self.edit).map(|c| c.swing.to_string())),
+            Setting::PatternLength => or_dash(pat.map(|p| p.length.to_string())),
+            Setting::PatternSwing => match pat.and_then(|p| p.swing) {
+                Some(v) => v.to_string(),
+                None => format!("- follows chain ({})", pr.focused_swing()),
+            },
+            Setting::HomeRoot => or_dash(pat.map(|p| NOTE_NAMES[p.home.root as usize % 12].into())),
+            Setting::HomeScale => or_dash(pat.map(|p| p.home.kind.name().into())),
+            Setting::LoopName => or_dash(lp.map(|l| l.name.clone())),
+            Setting::Dest => or_dash(lp.map(|l| l.dest.clone())),
+            Setting::LoopLength => or_dash(lp.map(|l| l.length.to_string())),
+            Setting::LoopSwing => or_dash(lp.and_then(|l| l.swing).map(|v| v.to_string())) + if lp.is_some_and(|l| l.swing.is_none()) { " follows pattern" } else { "" },
+            Setting::Group => or_dash(lp.and_then(|l| pat?.groups.get(l.group? as usize)).map(|g| g.name.clone())),
+            Setting::Choke => or_dash(lp.and_then(|l| l.choke).map(|c| c.to_string())),
+            Setting::Note => lp.map_or("-".into(), |l| self.note_text(l, l.drum.default, l.degree.default, l.octave.default)),
+            Setting::Mods => format!("{} on   (Return opens)", lp.map_or(0, |l| l.mods.len())),
+            Setting::InstName => or_dash(inst.map(|i| i.name.clone())),
+            Setting::Port | Setting::PortTyped => or_dash(inst.map(|i| i.port.clone())),
+            Setting::Channel => or_dash(inst.map(|i| i.channel.to_string())),
+            Setting::Grid => or_dash(song.map(|s| format!("{} steps", s.grid))),
+            Setting::BlockStart | Setting::BlockOffset | Setting::BlockSnapEnd | Setting::BlockPause => {
+                let Some(b) = self.cursor_block().and_then(|i| self.edited_chain().map(|c| c.blocks[i])) else { return "-".into() };
+                let g = self.cell_steps();
+                let end = b.start as u64 + pr.pattern_len(b.pattern);
+                match s {
+                    Setting::BlockStart => format!("step {}", b.start + 1),
+                    Setting::BlockOffset => format!("+{} from the grid line", b.start as u64 % g),
+                    Setting::BlockSnapEnd => format!("ends at step {} (Return: on the next grid line)", end),
+                    _ => match self.block_before(b) {
+                        Some(e) if e <= b.start as u64 => format!("{} steps", b.start as u64 - e),
+                        Some(_) => "overlaps the block before".into(),
+                        None => format!("{} steps from the chain start", b.start),
+                    },
+                }
+            }
+            Setting::MarkStep => match self.cursor_mark().and_then(|i| self.edited_chain().map(|c| c.marks[i])) {
+                Some(m) => format!("{} at step {}", m.kind.label(), m.step + 1),
+                None => "-".into(),
+            },
+        }
+    }
+
+    /// Where the block before `b` on its row ends.
+    fn block_before(&self, b: crate::model::Block) -> Option<u64> {
+        let c = self.edited_chain()?;
+        let row = self.project.page_of(b.pattern);
+        c.blocks
+            .iter()
+            .filter(|x| self.project.page_of(x.pattern) == row && x.start < b.start)
+            .map(|x| x.start as u64 + self.project.pattern_len(x.pattern))
+            .max()
+    }
+
+    /// Changes the block under the chain cursor.
+    fn with_block(&mut self, f: impl FnOnce(&mut crate::model::Block)) {
+        let Some(i) = self.cursor_block() else { return };
+        if let Some(c) = self.project.chains.get_mut(self.edit) {
+            f(&mut c.blocks[i]);
+            self.dirty = true;
+        }
+    }
+
+    /// Return on a field: cycles fields with a few choices, opens typed entry for the rest.
+    fn change_setting(&mut self, s: Setting) {
+        let cycle = |k: ScaleKind| ScaleKind::ALL[(ScaleKind::ALL.iter().position(|x| *x == k).unwrap_or(0) + 1) % ScaleKind::ALL.len()];
+        let text = self.setting_value(s);
+        match s {
+            Setting::Mode => self.ok("compose is the only mode so far"),
+            Setting::Name(kind) => {
+                let at = self.project.find(kind, self.edit).unwrap_or(SlotRef::FIRST);
+                self.start_entry(Purpose::Name { kind, at, how: NameHow::Rename }, text)
+            }
+            Setting::Tempo => {
+                let t = self.project.songs.get(self.edit).map_or(String::new(), |s| format!("{}", s.tempo_milli as f64 / 1000.0));
+                self.start_entry(Purpose::SongTempo, t);
+            }
+            Setting::Root | Setting::Scale => {
+                if let Some(song) = self.project.songs.get_mut(self.edit) {
+                    if s == Setting::Root {
+                        song.scale.root = (song.scale.root + 1) % 12;
+                    } else {
+                        song.scale.kind = cycle(song.scale.kind);
+                    }
+                    self.dirty = true;
+                }
+            }
+            Setting::HomeRoot | Setting::HomeScale => {
+                if let Some(p) = self.project.patterns.get_mut(self.edit) {
+                    if s == Setting::HomeRoot {
+                        p.home.root = (p.home.root + 1) % 12;
+                    } else {
+                        p.home.kind = cycle(p.home.kind);
+                    }
+                    self.dirty = true;
+                }
+            }
+            Setting::ChainSwing => self.start_entry(Purpose::ChainSwing, text),
+            Setting::Grid => {
+                let t = self.project.songs.get(self.edit).map_or(String::new(), |s| s.grid.to_string());
+                self.start_entry(Purpose::SongGrid, t);
+            }
+            Setting::BlockStart | Setting::BlockOffset | Setting::BlockPause | Setting::MarkStep => {
+                let purpose = match s {
+                    Setting::BlockStart => Purpose::BlockStart,
+                    Setting::BlockOffset => Purpose::BlockOffset,
+                    Setting::BlockPause => Purpose::BlockPause,
+                    _ => Purpose::MarkStep,
+                };
+                let t: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+                self.start_entry(purpose, t);
+            }
+            Setting::BlockSnapEnd => {
+                let Some(b) = self.cursor_block().and_then(|i| self.edited_chain().map(|c| c.blocks[i])) else { return };
+                let (g, len) = (self.cell_steps(), self.project.pattern_len(b.pattern));
+                let end = (b.start as u64 + len).div_ceil(g) * g;
+                let start = end.saturating_sub(len) as u32;
+                self.with_block(|b| b.start = start);
+                self.chain_cell = (start as u64 / g) as usize;
+                self.ok(format!("block ends at step {end}"));
+            }
+            Setting::PatternLength => self.start_entry(Purpose::PatternLength, text),
+            Setting::PatternSwing => {
+                let t = self.edited_pattern().and_then(|p| p.swing).map_or("-".into(), |v| v.to_string());
+                self.start_entry(Purpose::PatternSwing, t);
+            }
+            Setting::LoopName => self.start_entry(Purpose::LoopRename, text),
+            Setting::Dest => {
+                let names: Vec<String> = self.project.instruments.iter().map(|i| i.name.clone()).collect();
+                if let Some(l) = self.edited_loop_mut() {
+                    let i = names.iter().position(|x| *x == l.dest).map_or(0, |i| (i + 1) % names.len().max(1));
+                    if let Some(d) = names.get(i) {
+                        l.dest = d.clone();
+                    }
+                    self.dirty = true;
+                }
+            }
+            Setting::LoopLength => self.start_entry(Purpose::LoopLength, text),
+            Setting::LoopSwing => {
+                let t = self.edited_loop().and_then(|l| l.swing).map_or("-".into(), |v| v.to_string());
+                self.start_entry(Purpose::LoopSwing, t);
+            }
+            Setting::Group => self.move_group(),
+            Setting::Choke => self.start_entry(Purpose::Choke, text),
+            Setting::Note => {
+                let map: Vec<i16> = self.drum_map().iter().map(|d| d.note as i16).collect();
+                if map.is_empty() {
+                    let t = self.edited_loop().map_or(String::new(), |l| format!("{} {}", l.degree.default, l.octave.default));
+                    return self.start_entry(Purpose::LoopNote, t);
+                }
+                // With a drum map: none, then each sound in turn.
+                if let Some(l) = self.edited_loop_mut() {
+                    let i = map.iter().position(|n| *n == l.drum.default);
+                    l.drum.default = match i {
+                        None => map[0],
+                        Some(i) if i + 1 < map.len() => map[i + 1],
+                        Some(_) => -1,
+                    };
+                    self.dirty = true;
+                }
+            }
+            Setting::Mods => {
+                self.settings = None;
+                self.view = View::Mods;
+                self.list_sel = 0;
+            }
+            Setting::InstName => self.start_entry(Purpose::InstrumentName { rename: true }, text),
+            Setting::Port => self.cycle_port(),
+            Setting::PortTyped => self.start_entry(Purpose::InstrumentPort, text),
+            Setting::Channel => self.start_entry(Purpose::InstrumentChannel, text),
         }
     }
 
@@ -1111,6 +1852,7 @@ impl App {
         if let Some(i) = v.iter().position(|x| *x == self.loop_sel) {
             let j = (i as isize + by).clamp(0, v.len() as isize - 1) as usize;
             self.loop_sel = v[j];
+            self.step_focus = None;
         }
     }
 
@@ -1132,6 +1874,7 @@ impl App {
                 let i = v.iter().position(|x| *x == self.loop_sel).map_or(0, |i| (i + 1) % v.len().max(1));
                 if let Some(x) = v.get(i) {
                     self.loop_sel = *x;
+                    self.step_focus = None;
                 }
             }
             self.voice_drawer = true;
@@ -1139,30 +1882,35 @@ impl App {
             return;
         }
         if let Some(f) = keys::fkey(code) {
-            if let Some(p) = Param::ALL.get(f as usize - 1) {
+            if let Some(p) = Param::ALL.get(f as usize - 1).copied() {
                 self.voice_drawer = false;
-                if self.param == *p {
-                    let n = self.choices(*p);
-                    self.presets.cycle(*p, n);
-                    self.dirty = true;
+                if self.param == p {
+                    let n = self.choices(p);
+                    self.live(|a| a.presets.cycle(p, n));
                 } else {
-                    self.param = *p;
+                    // Switching the parameter writes nothing, not even to the focused step.
+                    self.param = p;
                 }
                 self.drawer_until = now + DRAWER_NS;
+            } else if f == 10 || f == 11 {
+                self.toggle_mix(Some(LoopRow::Loop(self.loop_sel)), f == 11);
+            } else if f == 8 {
+                self.open_euclid();
             }
             return;
         }
         match code {
-            keys::HOME | keys::END => {
-                if self.presets.dim_key(self.param, code == keys::END) {
-                    self.dirty = true;
-                    self.drawer_until = now + DRAWER_NS;
-                }
+            keys::HOME | keys::END if !self.dims(self.param).is_empty() => {
+                let (p, end) = (self.param, code == keys::END);
+                self.live(|a| {
+                    a.presets.dim_key(p, end);
+                });
+                self.drawer_until = now + DRAWER_NS;
             }
             keys::ENTER | keys::KP_ENTER if self.param == Param::On => self.err("On has no values: step keys toggle"),
             keys::ENTER | keys::KP_ENTER if self.param == Param::Event => self.fire_event(now),
-            keys::ENTER | keys::KP_ENTER | keys::BACKSPACE if self.param == Param::Drum && !self.drum_map().is_empty() => {
-                self.err("drums come from the instrument's drum map")
+            keys::ENTER | keys::KP_ENTER | keys::BACKSPACE if self.param == Param::Note && !self.drum_map().is_empty() => {
+                self.err("sounds come from the instrument's drum map")
             }
             keys::ENTER | keys::KP_ENTER => self.start_entry(Purpose::Value(self.param), String::new()),
             keys::BACKSPACE if self.param == Param::Event => self.err("events come from the loop's modulators"),
@@ -1176,11 +1924,102 @@ impl App {
                 if let Some(s) = keys::step_key(code) {
                     if self.del_held {
                         self.clear_step(s);
+                        self.step_focus = self.step_focus.filter(|f| *f != s);
                     } else {
+                        self.step_focus = Some(s);
                         self.write_step(s);
                     }
                 }
             }
+        }
+    }
+
+    /// Euclid mode starts on the loop's length with 4 pulses (fewer on a shorter loop).
+    fn open_euclid(&mut self) {
+        let Some(l) = self.edited_loop() else { return };
+        let steps = l.length.max(1);
+        self.euclid = Some((Euclid { steps, pulses: steps.min(4), rotation: 0 }, 0));
+        self.step_focus = None;
+        self.drawer_until = 0;
+    }
+
+    /// Tab moves between Steps, Pulses and Rotation; step keys set the field; Return writes
+    /// the On lane.
+    fn euclid_key(&mut self, code: u16) {
+        let Some((e, field)) = self.euclid else { return };
+        match code {
+            keys::TAB => self.euclid = Some((e, (field + 1) % 3)),
+            keys::ENTER | keys::KP_ENTER => {
+                if let Some(l) = self.edited_loop_mut() {
+                    e.write(l);
+                    self.dirty = true;
+                }
+                self.euclid = None;
+                self.ok(format!("euclid {} of {} written", e.pulses.min(e.steps), e.steps));
+            }
+            _ => {
+                if let Some(s) = keys::step_key(code) {
+                    self.euclid_set(s + 1);
+                }
+            }
+        }
+    }
+
+    /// Step key `n` (1..32): Steps n, Pulses n (at most Steps), or Rotation n - 1.
+    fn euclid_set(&mut self, n: usize) {
+        let Some((mut e, field)) = self.euclid else { return };
+        let n = n as u8;
+        match field {
+            0 => {
+                e.steps = n;
+                e.pulses = e.pulses.min(n);
+            }
+            1 => e.pulses = n.min(e.steps),
+            _ => e.rotation = n - 1,
+        }
+        self.euclid = Some((e, field));
+    }
+
+    /// The loop as it would be with the Euclid figure written, while Euclid mode is open.
+    fn preview(&self, l: &Loop) -> Option<Loop> {
+        let (e, _) = self.euclid?;
+        let mut l = l.clone();
+        e.write(&mut l);
+        Some(l)
+    }
+
+    /// A change of the current parameter's selection. The focused step follows it: its value
+    /// from the old selection goes and the new one is written.
+    fn live(&mut self, change: impl FnOnce(&mut Self)) {
+        let focus = self.step_focus.filter(|_| self.param != Param::On);
+        if let Some(s) = focus {
+            self.clear_step(s);
+        }
+        change(self);
+        if let Some(s) = focus {
+            self.write_step(s);
+        }
+        self.dirty = true;
+    }
+
+    /// Dimensions beside the value. A drum-mapped Note has none: its sounds are fixed notes.
+    fn dims(&self, p: Param) -> &'static [Dim] {
+        if p == Param::Note && !self.drum_map().is_empty() {
+            &[]
+        } else {
+            p.dims()
+        }
+    }
+
+    /// A note as the editor shows it: a drum sound's name (or the note), else the degree with
+    /// its octave mark.
+    fn note_text(&self, l: &Loop, drum: i16, degree: i16, octave: i16) -> String {
+        if drum < 0 {
+            return format!("{degree}{}", Dim::Octave.mark(octave));
+        }
+        match self.project.drums(&l.dest).iter().find(|d| d.note as i16 == drum) {
+            Some(d) => d.name.clone(),
+            None => note_name(drum as i32),
         }
     }
 
@@ -1194,8 +2033,8 @@ impl App {
         c.get(self.presets.selected[Param::Event.index()].min(c.len().saturating_sub(1))).copied()
     }
 
-    /// The drum map of the edited loop's instrument: when it has one, the Drum parameter
-    /// offers its sounds instead of the note presets.
+    /// The drum map of the edited loop's instrument: when it has one, the Note parameter
+    /// offers its sounds instead of scale degrees.
     fn drum_map(&self) -> &[DrumSound] {
         self.edited_loop().map_or(&[], |l| self.project.drums(&l.dest))
     }
@@ -1204,7 +2043,7 @@ impl App {
     fn choices(&self, p: Param) -> usize {
         match p {
             Param::Event => self.event_choices().len(),
-            Param::Drum if !self.drum_map().is_empty() => self.drum_map().len(),
+            Param::Note if !self.drum_map().is_empty() => self.drum_map().len(),
             _ => self.presets.len(p),
         }
     }
@@ -1212,7 +2051,7 @@ impl App {
     fn choice_label(&self, p: Param, i: usize) -> String {
         match p {
             Param::Event => self.event_choices().get(i).map_or("-".into(), |e| e.label()),
-            Param::Drum if !self.drum_map().is_empty() => self.drum_map().get(i).map_or("-".into(), |d| d.name.clone()),
+            Param::Note if !self.drum_map().is_empty() => self.drum_map().get(i).map_or("-".into(), |d| d.name.clone()),
             _ => self.presets.label(p, i),
         }
     }
@@ -1255,11 +2094,13 @@ impl App {
             return;
         }
         let map = self.drum_map();
-        let mapped = (self.param == Param::Drum && !map.is_empty())
-            .then(|| map[self.presets.selected[Param::Drum.index()].min(map.len() - 1)].note);
+        let mapped = (self.param == Param::Note && !map.is_empty())
+            .then(|| map[self.presets.selected[Param::Note.index()].min(map.len() - 1)].note);
         if let Some(note) = mapped {
             if let Some(l) = self.edited_loop_mut() {
                 l.drum.set(s, Cell::Lock(note as i16));
+                // Writing a note switches the step on.
+                l.on.set(s, Cell::Lock(1));
                 self.dirty = true;
             }
             return;
@@ -1274,16 +2115,17 @@ impl App {
         let degrees = self.edited_pattern().map_or(12, |p| p.home.len());
         let Some(l) = self.edited_loop_mut() else { return };
         match (param, v) {
-            (Param::Pitch, Value::Single(d)) => {
+            (Param::Note, Value::Single(d)) => {
                 if d < 1 || d as usize > degrees {
                     return self.err(format!("degree {d} is not in the home scale (1..{degrees})"));
                 }
                 l.degree.set(s, Cell::Lock(d));
                 l.octave.set(s, Cell::Lock(octave));
+                l.drum.set(s, Cell::Empty);
+                l.on.set(s, Cell::Lock(1));
             }
             (Param::Velocity, Value::Single(x)) => l.velocity.set(s, Cell::Lock(x)),
             (Param::Length, Value::Single(x)) => l.gate.set(s, Cell::Lock(x)),
-            (Param::Drum, Value::Single(x)) => l.drum.set(s, Cell::Lock(x)),
             (Param::Ratchet, Value::Single(x)) => {
                 l.ratchet.set(s, Cell::Lock(x));
                 l.ratchet_vel.set(s, Cell::Lock(ramps.0));
@@ -1314,13 +2156,13 @@ impl App {
         let Some(l) = self.edited_loop_mut() else { return };
         match param {
             Param::On => l.on.set(s, Cell::Empty),
-            Param::Pitch => {
-                l.degree.set(s, Cell::Empty);
-                l.octave.set(s, Cell::Empty);
+            Param::Note => {
+                for lane in [&mut l.degree, &mut l.octave, &mut l.drum] {
+                    lane.set(s, Cell::Empty);
+                }
             }
             Param::Velocity => l.velocity.set(s, Cell::Empty),
             Param::Length => l.gate.set(s, Cell::Empty),
-            Param::Drum => l.drum.set(s, Cell::Empty),
             Param::Cc => {
                 if let Some(lane) = cc.and_then(|c| l.ccs.iter_mut().find(|x| x.cc == c)) {
                     lane.lane.set(s, Cell::Empty);
@@ -1355,20 +2197,27 @@ impl App {
                 fb(Feedback::TransportLed { which: Transport::StartStop, on: self.seq.is_running() });
             }
             Control::Tempo { delta } => {
-                let bpm = (self.project.tempo_milli as i32 + 500) / 1000 + delta as i32;
-                self.project.tempo_milli = bpm.clamp(20, 300) as u32 * 1000;
-                self.seq.set_tempo(self.project.tempo_milli);
-                fb(Feedback::Tempo { bpm: (self.project.tempo_milli / 1000) as u16 });
-                self.dirty = true;
+                // The tempo knob sets the song in focus, which is what plays.
+                if let Some(s) = self.project.songs.get_mut(self.project.focus.song) {
+                    let bpm = (s.tempo_milli as i32 + 500) / 1000 + delta as i32;
+                    s.tempo_milli = bpm.clamp(20, 300) as u32 * 1000;
+                    self.dirty = true;
+                }
+                self.seq.set_tempo(self.project.tempo_milli());
+                fb(Feedback::Tempo { bpm: ((self.seq.bpm_milli() + 500) / 1000) as u16 });
             }
             Control::EncoderTurn { index, delta } if self.stepping() && (index as usize) < STEPS => {
                 self.turn(index as usize, delta as i16);
                 fb(Feedback::Ring { index, value: self.ring(index as usize) });
                 fb(Feedback::EncoderLed { index, on: self.step_on(index as usize) });
             }
+            Control::EncoderPush { index, pressed: true } if self.euclid.is_some() && self.stepping() && (index as usize) < STEPS => {
+                self.euclid_set(index as usize + 1);
+            }
             Control::EncoderPush { index, pressed: true } if self.stepping() && (index as usize) < STEPS => {
                 let s = index as usize;
                 let on = self.step_on(s);
+                self.step_focus = Some(s);
                 if let Some(l) = self.edited_loop_mut() {
                     l.on.set(s, Cell::Lock(!on as i16));
                     self.dirty = true;
@@ -1386,23 +2235,28 @@ impl App {
             _ => None,
         };
         let n = self.edited_pattern().map_or(12, |p| p.home.len()) as i16;
+        let map: Vec<i16> = self.drum_map().iter().map(|d| d.note as i16).collect();
         let Some(l) = self.edited_loop_mut() else { return };
         match param {
             Param::On => l.on.set(s, Cell::Lock(if delta > 0 { 1 } else { 0 })),
-            Param::Pitch => {
+            Param::Note if !map.is_empty() => {
+                // Through the drum map's sounds in their order.
+                let at = map.iter().position(|x| *x == l.drum.value(s)).map_or(-1, |i| i as i16);
+                let i = (at + delta).clamp(0, map.len() as i16 - 1) as usize;
+                l.drum.set(s, Cell::Lock(map[i]));
+                l.on.set(s, Cell::Lock(1));
+            }
+            Param::Note => {
                 // Degrees count on into the next octave past the scale's top degree.
                 let total = l.octave.value(s) * n + (l.degree.value(s) - 1) + delta;
                 let total = total.clamp(ENC_OCTAVE_MIN * n, ENC_OCTAVE_MAX * n + n - 1);
                 l.degree.set(s, Cell::Lock(total.rem_euclid(n) + 1));
                 l.octave.set(s, Cell::Lock(total.div_euclid(n)));
+                l.drum.set(s, Cell::Empty);
+                l.on.set(s, Cell::Lock(1));
             }
             Param::Velocity => l.velocity.set(s, Cell::Lock((l.velocity.value(s) + delta).clamp(1, 127))),
             Param::Length => l.gate.set(s, Cell::Lock((l.gate.value(s) + delta).clamp(1, crate::model::MAX_GATE_TICKS))),
-            Param::Drum => {
-                let v = l.drum.value(s);
-                let base = if v < 0 { 36 } else { v };
-                l.drum.set(s, Cell::Lock((base + delta).clamp(0, 127)));
-            }
             Param::Cc => {
                 let Some(cc) = cc else { return };
                 let Some(lane) = l.cc_lane_mut(cc) else { return };
@@ -1419,7 +2273,8 @@ impl App {
     }
 
     fn step_on(&self, s: usize) -> bool {
-        self.edited_pattern().and_then(|p| p.loops.get(self.loop_sel)).is_some_and(|l| l.on.value(s) != 0)
+        let Some(l) = self.edited_loop() else { return false };
+        self.preview(l).as_ref().unwrap_or(l).on.value(s) != 0
     }
 
     /// Ring position 0..127 for the current parameter's value of a step.
@@ -1428,10 +2283,10 @@ impl App {
         let Some(l) = p.loops.get(self.loop_sel) else { return 0 };
         let v = match self.param {
             Param::On => l.on.value(s) * 127,
-            Param::Pitch => p.home.note(l.degree.value(s), l.octave.value(s)) as i16,
+            Param::Note if l.drum.value(s) >= 0 => l.drum.value(s),
+            Param::Note => p.home.note(l.degree.value(s), l.octave.value(s)) as i16,
             Param::Velocity => l.velocity.value(s),
             Param::Length => l.gate.value(s) * 127 / crate::model::MAX_GATE_TICKS,
-            Param::Drum => l.drum.value(s),
             Param::Cc => match self.presets.current(Param::Cc) {
                 Some(Value::Cc { cc, .. }) => l.cc_lane(cc).map_or(0, |x| x.value(s)),
                 _ => 0,
@@ -1442,15 +2297,18 @@ impl App {
         v.clamp(0, 127) as u8
     }
 
-    /// Sends rings and step lights for step mode, or dark rings elsewhere.
-    pub fn refresh(&self, fb: &mut impl FnMut(Feedback)) {
+    /// Sends rings and step lights for step mode, or dark rings elsewhere. The focused
+    /// step's light blinks.
+    pub fn refresh(&self, now: u64, fb: &mut impl FnMut(Feedback)) {
         let step = self.stepping();
+        let blink = (now / BLINK_NS) % 2 == 0;
         for i in 0..ENCODERS.min(STEPS) {
+            let lit = if self.step_focus == Some(i) { blink } else { self.step_on(i) };
             fb(Feedback::Ring { index: i as u8, value: if step { self.ring(i) } else { 0 } });
-            fb(Feedback::EncoderLed { index: i as u8, on: step && self.step_on(i) });
+            fb(Feedback::EncoderLed { index: i as u8, on: step && lit });
         }
         fb(Feedback::TransportLed { which: Transport::StartStop, on: self.seq.is_running() });
-        fb(Feedback::Tempo { bpm: ((self.project.tempo_milli + 500) / 1000) as u16 });
+        fb(Feedback::Tempo { bpm: ((self.seq.bpm_milli() + 500) / 1000) as u16 });
     }
 
     // ---------------------------------------------------------------- drawing
@@ -1466,12 +2324,15 @@ impl App {
             View::Step => self.draw_step(now, sc),
             View::Group => self.draw_group(now, sc),
             View::Mods => self.draw_mods(sc),
-            View::Chain | View::Song => self.draw_list(sc),
+            View::Chain => self.draw_chain(sc),
+            View::Song => self.draw_list(sc),
             View::Routing => self.draw_routing(sc),
             View::Rigs => self.draw_rigs(sc),
         }
+        self.draw_settings(sc);
+        self.draw_browse(sc);
         if !self.blockers.is_empty() {
-            let y0 = 21usize.saturating_sub(self.blockers.len().min(8) + 1);
+            let y0 = MSG_ROW.saturating_sub(self.blockers.len().min(8) + 1);
             sc.text(2, y0, &format!("{:<60}", "Blocked by (clear these first):"), WHITE | BRIGHT, RED);
             for (i, b) in self.blockers.iter().take(8).enumerate() {
                 sc.text(2, y0 + 1 + i, &format!(" {b:<59}"), WHITE | BRIGHT, RED);
@@ -1479,8 +2340,8 @@ impl App {
         }
         if let Some(e) = &self.entry {
             let label = match e.purpose {
-                Purpose::Name { kind, at, how } => format!(
-                    "{} {} {at}",
+                Purpose::Name { kind, how, .. } => format!(
+                    "{} {}",
                     match how {
                         NameHow::New => "new",
                         NameHow::Rename => "rename",
@@ -1499,12 +2360,21 @@ impl App {
                 Purpose::RigName => "store rig as".into(),
                 Purpose::LoopLength => "loop length".into(),
                 Purpose::PatternLength => "pattern length".into(),
-                Purpose::PatternSwing => format!("pattern swing {SWING_MIN}..{SWING_MAX}"),
+                Purpose::PatternSwing => format!("pattern swing {SWING_MIN}..{SWING_MAX}, - follows chain"),
+                Purpose::ChainSwing => format!("chain swing {SWING_MIN}..{SWING_MAX}"),
+                Purpose::PageName { .. } => "page name".into(),
+                Purpose::LoopRename => "rename loop".into(),
+                Purpose::LoopNote => "loop note: degree, or degree and octave (3 -1)".into(),
+                Purpose::SongGrid => format!("song grid 1..{STEPS} steps"),
+                Purpose::BlockStart => "block start step".into(),
+                Purpose::BlockOffset => "steps after the grid line".into(),
+                Purpose::BlockPause => "steps after the block before on its row".into(),
+                Purpose::MarkStep => "marker step".into(),
                 Purpose::LoopSwing => format!("loop swing {SWING_MIN}..{SWING_MAX}, - follows pattern"),
                 Purpose::ModRate => "rate: beats (4, 0.25) or Hz (2hz)".into(),
                 Purpose::ModDepth => "depth -1..1".into(),
                 Purpose::ModOffset => "offset -1..1".into(),
-                Purpose::Tempo => "tempo BPM".into(),
+                Purpose::SongTempo => "song tempo BPM".into(),
                 Purpose::Value(p) => format!("{} value", p.label()),
             };
             sc.text(0, MSG_ROW, &format!("{:<W$}", format!(" {label}: {}_   (Return ok, Esc cancel)", e.text)), BLACK, YELLOW);
@@ -1529,21 +2399,28 @@ impl App {
             View::Rigs => "LIBRARY > rig".into(),
         };
         sc.text(0, 0, &format!(" {title:<26}"), BLACK, CYAN);
-        let pl = self.seq.playlist();
-        let pos = self.seq.position();
-        let at = pl.get(pos).map(|r| r.to_string()).unwrap_or("-".into());
-        let src = match self.seq.source() {
-            Source::Song(_) => "song",
-            Source::Pattern(_) => "pattern",
+        // The chain (or the pattern being edited) that plays, and its grid cell like a bar
+        // counter.
+        let g = self.seq.timeline().grid.max(1);
+        let cur = self.seq.current_step();
+        let (name, cell, cells, step) = match (self.seq.part(), self.seq.source()) {
+            (Some(p), src) => {
+                let name = match src {
+                    Source::Song(_) => self.project.name_of(Kind::Chain, p.chain),
+                    Source::Pattern(id) => self.project.name_of(Kind::Pattern, id),
+                };
+                let r = cur - p.start;
+                (name.unwrap_or("-"), r / g + 1, p.len.div_ceil(g), r % g + 1)
+            }
+            (None, _) => ("-", 0, 0, 0),
         };
+        let name: String = name.chars().take(10).collect();
+        let cue = self.seq.cue();
+        let cue_cell = self.seq.timeline().part_at(cue).map_or(1, |p| (cue - p.start) / g + 1);
         let t = format!(
-            "{} {:>5.1} BPM  {src} {}/{} {at:<6} step {:>2}  cue {}",
+            "{} {:>5.1} BPM  {name:<10} {cell}/{cells}  step {step:>2}  cue {cue_cell}",
             if self.seq.is_running() { "PLAY " } else { "PAUSE" },
-            self.project.tempo_milli as f64 / 1000.0,
-            pos + 1,
-            pl.len(),
-            self.seq.pattern_step() + 1,
-            self.seq.cue() + 1
+            self.seq.bpm_milli() as f64 / 1000.0,
         );
         sc.text(27, 0, &format!("{t:<w$}", w = W - 27), if self.seq.is_running() { GREEN | BRIGHT } else { WHITE }, BLACK);
         sc.text(0, 1, &"-".repeat(W), BLACK | BRIGHT, BLACK);
@@ -1551,20 +2428,20 @@ impl App {
 
     fn fkeys(&self, sc: &mut Screen) {
         let labels: [&str; 12] = match self.view {
-            View::Home => ["Patt", "Chan", "Song", "Rout", "Tmpo", "", "", "", "", "", "", ""],
+            View::Home => ["Patt", "Chan", "Song", "Rout", "", "", "", "", "", "", "", "Set"],
             View::Manager(k) => {
-                let filled = self.project.name_of(k, self.cursor[kind_index(k)]).is_some();
+                let filled = self.project.name_at(k, self.cursor[kind_index(k)]).is_some();
                 [if filled { "Name" } else { "New" }, "Copy", "Pste", "Appd", "Focs", "Lib+", "Lib>", "", "+Pg", "-Pg", "", ""]
             }
             View::Library(_) => ["", "", "", "", "", "", "Open", "", "", "", "", ""],
-            View::Loops => ["Add", "Del", "LLen", "Dest", "PLen", "Mod", "LSwg", "PSwg", "Grp+", "Chok", "Grp", ""],
-            View::Step => ["On", "Ptch", "Vel", "Len", "Drum", "CC", "Evt", "Rtch", "", "", "", ""],
-            View::Group => ["On", "Ptch", "Vel", "Len", "Drum", "CC", "Evt", "Rtch", "Voic", "", "", ""],
-            View::Routing => ["Add", "Del", "Name", "Port", "PTyp", "Chan", "Rig+", "Rig>", "", "", "", ""],
+            View::Loops => ["Add", "Del", "Grp+", "Grp", "", "", "Mute", "Solo", "", "", "", "Set"],
+            View::Step => ["On", "Note", "Vel", "Len", "CC", "Evt", "Rtch", "Eucl", "", "Mute", "Solo", "Set"],
+            View::Group => ["On", "Note", "Vel", "Len", "CC", "Evt", "Rtch", "Eucl", "Voic", "Mute", "Solo", "Set"],
+            View::Routing => ["Add", "Del", "", "", "", "", "Rig+", "Rig>", "", "", "", "Set"],
             View::Rigs => [""; 12],
             View::Mods => ["On", "Shap", "Rate", "Dpth", "Offs", "Rtrg", "Rsd", "", "", "", "", ""],
-            View::Song => ["Root", "Scal", "", "", "", "", "", "", "", "", "", ""],
-            View::Chain => [""; 12],
+            View::Song => ["Add", "Up", "Down", "Rpt", "", "", "", "", "", "", "", "Set"],
+            View::Chain => ["Add", "", "", "Rpt", "LpIn", "LpOt", "Cue", "", "", "", "", "Set"],
         };
         for (i, l) in labels.iter().enumerate() {
             let x = i * 6;
@@ -1579,7 +2456,8 @@ impl App {
             View::Home => "Esc up",
             View::Step | View::Group => "Tab view",
             View::Loops | View::Manager(_) => "^ edit",
-            View::Chain | View::Song => "Del remove",
+            View::Chain => "Sh+< > mv",
+            View::Song => "Del remove",
             View::Rigs => "Ret open",
             _ => "Esc back",
         };
@@ -1589,17 +2467,17 @@ impl App {
     fn draw_home(&self, sc: &mut Screen) {
         let p = &self.project;
         let f = p.focus;
-        let nm = |k: Kind, r: SlotRef| p.name_of(k, r).unwrap_or("(empty)").to_string();
+        let nm = |k: Kind, id: Id| p.name_of(k, id).unwrap_or("(empty)").to_string();
         sc.text(2, 3, "Mode: compose", WHITE, BLACK);
-        sc.text(2, 4, &format!("Tempo: {:.1} BPM", p.tempo_milli as f64 / 1000.0), WHITE, BLACK);
+        sc.text(2, 4, &format!("Tempo: {:.1} BPM (song in focus)", p.tempo_milli() as f64 / 1000.0), WHITE, BLACK);
         sc.text(2, 5, &format!("Playing scale: {}", p.playing_scale().label()), WHITE, BLACK);
         sc.text(2, 7, "Focus", YELLOW | BRIGHT, BLACK);
-        sc.text(4, 8, &format!("song    {:<6} {}", f.song, nm(Kind::Song, f.song)), WHITE, BLACK);
-        sc.text(4, 9, &format!("chain   {:<6} {}", f.chain, nm(Kind::Chain, f.chain)), WHITE, BLACK);
-        sc.text(4, 10, &format!("pattern {:<6} {}", f.pattern, nm(Kind::Pattern, f.pattern)), WHITE, BLACK);
+        sc.text(4, 8, &format!("song    {}", nm(Kind::Song, f.song)), WHITE, BLACK);
+        sc.text(4, 9, &format!("chain   {}", nm(Kind::Chain, f.chain)), WHITE, BLACK);
+        sc.text(4, 10, &format!("pattern {}", nm(Kind::Pattern, f.pattern)), WHITE, BLACK);
         sc.text(2, 12, "Song sequence", YELLOW | BRIGHT, BLACK);
         for (i, r) in p.setlist.iter().take(MSG_ROW - 13).enumerate() {
-            sc.text(4, 13 + i, &format!("{:>2}. {:<6} {}", i + 1, r, nm(Kind::Song, *r)), WHITE, BLACK);
+            sc.text(4, 13 + i, &format!("{:>2}. {}", i + 1, nm(Kind::Song, *r)), WHITE, BLACK);
         }
     }
 
@@ -1611,37 +2489,26 @@ impl App {
             Kind::Chain => p.focus.chain,
             Kind::Song => p.focus.song,
         };
-        sc.text(
-            1,
-            2,
-            &format!(
-                "page {}/{} {:<9}  cursor {} {}   focus {} {}",
-                at.page + 1,
-                p.page_count(k),
-                p.page_name(k, at.page as usize),
-                at,
-                p.name_of(k, at).unwrap_or(""),
-                focus,
-                p.name_of(k, focus).unwrap_or("")
-            ),
-            WHITE,
-            BLACK,
-        );
+        let page = format!(" page {}/{} {:<9}", at.page + 1, p.page_count(k), p.page_label(k, at.page as usize));
+        let (fg, bg) = if self.page_line { (BLACK, WHITE) } else { (WHITE, BLACK) };
+        sc.text(0, 2, &page, fg, bg);
+        let rest = format!("  focus {}", p.name_of(k, focus).unwrap_or("-"));
+        sc.text(page.len(), 2, &rest, WHITE, BLACK);
         for slot in 0..SLOTS as u8 {
             let r = SlotRef { page: at.page, slot };
             let (x, y) = ((slot % 8) as usize * 10, 4 + (slot / 8) as usize * 2);
-            let name = p.name_of(k, r);
-            let (fg, bg) = if r == at {
+            let name = p.name_at(k, r);
+            let focused = name.is_some() && p.id_at(k, r) == Some(focus);
+            let (fg, bg) = if r == at && !self.page_line {
                 (BLACK, if name.is_some() { WHITE } else { BLUE })
-            } else if r == focus {
+            } else if focused {
                 (YELLOW | BRIGHT, BLACK)
             } else if name.is_some() {
                 (WHITE, BLACK)
             } else {
                 (BLACK | BRIGHT, BLACK)
             };
-            let tag = format!("{}{}", (b'a' + slot / 8) as char, slot % 8 + 1);
-            sc.text(x, y, &format!("{:<9}", format!("{tag}{}", if r == focus { " *" } else { "" })), fg, bg);
+            sc.text(x, y, &format!("{:<9}", if focused { "*" } else { "" }), fg, bg);
             sc.text(x, y + 1, &format!("{:<9}", name.unwrap_or(".")), fg, bg);
         }
         if let Some(c) = &self.clip {
@@ -1651,8 +2518,7 @@ impl App {
 
     fn draw_library(&self, k: Kind, sc: &mut Screen) {
         let rows = self.library.rows(k);
-        let into = self.cursor[kind_index(k)];
-        sc.text(1, 2, &format!("open a {} into {}   (Up/Down, Return)", k.name(), into), WHITE, BLACK);
+        sc.text(1, 2, &format!("open a {} into the cursor slot   (Up/Down, Return)", k.name()), WHITE, BLACK);
         if rows.is_empty() {
             sc.text(2, 4, "library is empty: F6 in a manager stores an element", BLACK | BRIGHT, BLACK);
         }
@@ -1670,13 +2536,19 @@ impl App {
         sc.text(
             1,
             2,
-            &format!("pattern {} {}   length {}   swing {}   home scale {}", self.edit, p.name, p.length, p.swing, p.home.label()),
+            &format!(
+                "pattern {}   length {}   swing {}   home scale {}",
+                p.name,
+                p.length,
+                p.swing.map_or(format!("{} (chain)", self.project.focused_swing()), |s| s.to_string()),
+                p.home.label()
+            ),
             WHITE,
             BLACK,
         );
         let rows = p.rows();
         if rows.is_empty() {
-            sc.text(2, 4, "no loops: F1 adds a loop, F9 a group", BLACK | BRIGHT, BLACK);
+            sc.text(2, 4, "no loops: F1 adds a loop, F3 a group", BLACK | BRIGHT, BLACK);
         }
         let loop_line = |l: &Loop, indent: &str| {
             let used = (0..STEPS).filter(|s| l.on.value(*s) != 0).count();
@@ -1688,19 +2560,36 @@ impl App {
                 used,
                 l.ccs.len(),
                 l.mods.len(),
-                l.swing.map_or("pat".into(), |s| s.to_string()),
+                l.swing.map_or("-".into(), |s| s.to_string()),
                 l.choke.map_or(String::new(), |c| format!("  choke {c}"))
             )
         };
+        let solo = p.any_solo();
+        let mark = |mute: bool, solo: bool| if solo { 'S' } else if mute { 'M' } else { ' ' };
         let (first, shown) = page(self.loop_row, 4);
         for (r, row) in rows.iter().enumerate().skip(first).take(shown) {
             let sel = r == self.loop_row;
-            let line = match row {
-                LoopRow::Loop(i) => loop_line(&p.loops[*i], " "),
-                LoopRow::Voice(i) => loop_line(&p.loops[*i], "   "),
-                LoopRow::Group(g) => format!(" [{}]  group of {} voices", p.groups[*g].name, p.voices(*g).count()),
+            let (line, audible) = match row {
+                LoopRow::Loop(i) | LoopRow::Voice(i) => {
+                    let l = &p.loops[*i];
+                    let indent = if matches!(row, LoopRow::Voice(_)) { "   " } else { " " };
+                    (format!("{}{}", mark(l.mute, l.solo), loop_line(l, indent)), p.audible(*i, solo))
+                }
+                LoopRow::Group(g) => {
+                    let gr = &p.groups[*g];
+                    let line = format!("{} [{}]  group of {} voices", mark(gr.mute, gr.solo), gr.name, p.voices(*g).count());
+                    (line, p.voices(*g).any(|v| p.audible(v, solo)))
+                }
             };
-            let fg = if sel { BLACK } else if matches!(row, LoopRow::Group(_)) { YELLOW | BRIGHT } else { WHITE };
+            let fg = if sel {
+                BLACK
+            } else if !audible {
+                BLACK | BRIGHT
+            } else if matches!(row, LoopRow::Group(_)) {
+                YELLOW | BRIGHT
+            } else {
+                WHITE
+            };
             sc.text(1, 4 + r - first, &format!("{line:<w$}", w = W - 2), fg, if sel { WHITE } else { BLACK });
         }
     }
@@ -1716,19 +2605,21 @@ impl App {
         for s in (0..STEPS).step_by(4) {
             sc.text(col(s), 3, &(s + 1).to_string(), BLACK | BRIGHT, BLACK);
         }
-        let playing_here = self.seq.is_running() && self.seq.current_pattern() == Some(self.edit);
+        let at = self.seq.is_running().then(|| self.seq.step_in(self.edit)).flatten();
         let sel_row = voices.iter().position(|v| *v == self.loop_sel).unwrap_or(0);
         let (first, shown) = page(sel_row, 4);
         for (r, v) in voices.iter().enumerate().skip(first).take(shown) {
-            let l = &p.loops[*v];
-            let y = 4 + r - first;
             let sel = *v == self.loop_sel;
+            let preview = if sel { self.preview(&p.loops[*v]) } else { None };
+            let l = preview.as_ref().unwrap_or(&p.loops[*v]);
+            let y = 4 + r - first;
             sc.text(0, y, &format!("{:<8}", l.name.chars().take(8).collect::<String>()), if sel { BLACK } else { WHITE }, if sel { WHITE } else { BLACK });
-            let head = playing_here.then(|| (self.seq.pattern_step() % l.length.max(1) as u64) as usize);
+            let head = at.map(|ps| (ps % l.length.max(1) as u64) as usize);
             for s in 0..STEPS {
                 let inside = s < l.length as usize;
                 let on = l.on.value(s) != 0;
-                let bg = if head == Some(s) { BLUE } else { BLACK };
+                let focused = sel && self.step_focus == Some(s);
+                let bg = if focused { YELLOW } else if head == Some(s) { BLUE } else { BLACK };
                 if self.param == Param::On {
                     // One solid cell per step that is on, a gap after it, so steps stay apart.
                     let (t, fg, cbg) = if on { (" ", WHITE, if inside { GREEN } else { WHITE }) } else { (".", if inside { WHITE } else { BLACK | BRIGHT }, bg) };
@@ -1743,6 +2634,7 @@ impl App {
             }
         }
         self.draw_selection(now, sc);
+        self.draw_euclid(sc);
     }
 
     fn draw_routing(&self, sc: &mut Screen) {
@@ -1778,26 +2670,92 @@ impl App {
     }
 
     fn draw_list(&self, sc: &mut Screen) {
-        let (title, entries, kind): (String, Vec<SlotRef>, Kind) = match self.view {
-            View::Chain => match self.project.chains.get(self.edit) {
-                Some(c) => (format!("chain {} {}", self.edit, c.name), c.entries.clone(), Kind::Pattern),
-                None => return,
-            },
-            _ => match self.project.songs.get(self.edit) {
-                Some(s) => (format!("song {} {}   scale {}", self.edit, s.name, s.scale.label()), s.entries.clone(), Kind::Chain),
-                None => return,
-            },
-        };
+        let Some(song) = self.project.songs.get(self.edit) else { return };
+        let title = format!("song {}   tempo {:.1} BPM   scale {}   grid {}", song.name, song.tempo_milli as f64 / 1000.0, song.scale.label(), song.grid);
         sc.text(1, 2, &title, WHITE, BLACK);
-        if entries.is_empty() {
-            sc.text(2, 4, &format!("empty: F4 in the {} manager appends", kind.name()), BLACK | BRIGHT, BLACK);
+        if song.entries.is_empty() {
+            sc.text(2, 4, "empty: F1 adds a chain", BLACK | BRIGHT, BLACK);
         }
         let (first, shown) = page(self.list_sel, 4);
-        for (i, r) in entries.iter().enumerate().skip(first).take(shown) {
+        for (i, id) in song.entries.iter().enumerate().skip(first).take(shown) {
             let sel = i == self.list_sel;
-            let name = self.project.name_of(kind, *r).unwrap_or("(missing)");
-            let line = format!(" {:>2}. {:<6} {}", i + 1, r, name);
+            let line = format!(" {:>2}. {}", i + 1, self.project.name_of(Kind::Chain, *id).unwrap_or("(missing)"));
             sc.text(1, 4 + i - first, &format!("{line:<50}"), if sel { BLACK } else { WHITE }, if sel { WHITE } else { BLACK });
+        }
+    }
+
+    /// The chain as a grid: one row per pattern page, one column per grid cell. Blocks show
+    /// their pattern's name across their cells; `~` marks one off the grid.
+    fn draw_chain(&self, sc: &mut Screen) {
+        let Some(c) = self.edited_chain() else { return };
+        let pr = &self.project;
+        let g = self.cell_steps();
+        let len = pr.chain_len(c);
+        // A one-cell block shows 3 letters: the info line names the one under the cursor.
+        let under = self.cursor_block().map(|i| c.blocks[i]).map_or(String::new(), |b| {
+            format!("   > {} at step {}", pr.name_of(Kind::Pattern, b.pattern).unwrap_or("?"), b.start + 1)
+        });
+        sc.text(1, 2, &format!("chain {}   swing {}   grid {}   {} steps{under}", c.name, c.swing, g, len), WHITE, BLACK);
+        const LABEL: usize = 11;
+        const CW: usize = 4;
+        let visible = (W - LABEL) / CW;
+        let first = self.chain_cell.saturating_sub(visible - 1);
+        let x_of = |cell: usize| LABEL + (cell - first) * CW;
+        // Cell numbers, the playing cell and the markers on their cells.
+        let playing = self.seq.part().filter(|p| p.chain == self.edit).map(|p| (self.seq.current_step() - p.start) / g);
+        for cell in first..first + visible {
+            let bg = if self.seq.is_running() && playing == Some(cell as u64) { BLUE } else { BLACK };
+            sc.text(x_of(cell), 3, &format!("{:<4}", cell + 1), BLACK | BRIGHT, bg);
+        }
+        let mut marks = vec![String::new(); visible];
+        for m in &c.marks {
+            let cell = (m.step as u64 / g) as usize;
+            if (first..first + visible).contains(&cell) {
+                let ch = match m.kind {
+                    Marker::LoopIn => "[",
+                    Marker::LoopOut => "]",
+                    Marker::Cue => "c",
+                };
+                marks[cell - first] += if m.step as u64 % g == 0 { ch.to_string() } else { format!("~{ch}") }.as_str();
+            }
+        }
+        for (i, m) in marks.iter().enumerate() {
+            sc.text(LABEL + i * CW, 4, &format!("{:<4}", m.chars().take(4).collect::<String>()), YELLOW | BRIGHT, BLACK);
+        }
+        let rows = pr.chain_rows(c);
+        if rows.is_empty() {
+            sc.text(2, 6, "empty: F1 adds a pattern", BLACK | BRIGHT, BLACK);
+        }
+        for (r, page) in rows.iter().enumerate().take(MSG_ROW - 6) {
+            let y = 5 + r;
+            let label: String = pr.page_label(Kind::Pattern, *page as usize).chars().take(LABEL - 1).collect();
+            let silent = r >= MAX_ROWS;
+            sc.text(0, y, &format!("{label:<w$}", w = LABEL), if silent { RED | BRIGHT } else { WHITE }, BLACK);
+            for cell in first..first + visible {
+                let cur = r == self.chain_row && cell == self.chain_cell;
+                sc.text(x_of(cell), y, ".   ", if cur { BLACK } else { BLACK | BRIGHT }, if cur { YELLOW } else { BLACK });
+            }
+            let mut on_row: Vec<(usize, &crate::model::Block)> = c.blocks.iter().enumerate().filter(|(_, b)| pr.page_of(b.pattern) == Some(*page)).collect();
+            on_row.sort_by_key(|(i, b)| (b.start, *i));
+            for (n, (i, b)) in on_row.iter().enumerate() {
+                let start = b.start as u64;
+                let end = start + pr.pattern_len(b.pattern);
+                let (c0, c1) = ((start / g) as usize, (end.div_ceil(g) as usize).max(start as usize / g as usize + 1));
+                let (from, to) = (c0.max(first), c1.min(first + visible));
+                if from >= to {
+                    continue;
+                }
+                let sel = r == self.chain_row && self.cursor_block() == Some(*i);
+                let name = pr.name_of(Kind::Pattern, b.pattern).unwrap_or("?");
+                let text = format!("{}{}", if start % g != 0 { "~" } else { "" }, if from > c0 { "" } else { name });
+                let w = (to - from) * CW - 1;
+                let text: String = format!("{text:<w$}").chars().take(w).collect();
+                let bg = if sel { YELLOW } else if n % 2 == 0 { GREEN } else { CYAN };
+                sc.text(x_of(from), y, &text, BLACK, bg);
+            }
+        }
+        if rows.len() > MAX_ROWS {
+            sc.text(1, MSG_ROW - 1, &format!("only {MAX_ROWS} rows play at once: red rows are silent"), RED | BRIGHT, BLACK);
         }
     }
 
@@ -1805,22 +2763,12 @@ impl App {
         let set = |c: Cell| c != Cell::Empty;
         match self.param {
             Param::On => ((if l.on.value(s) != 0 { "" } else { "." }).into(), set(l.on.cell(s))),
-            Param::Pitch => {
-                let (d, o) = (l.degree.value(s), l.octave.value(s));
-                (format!("{d}{}", Dim::Octave.mark(o)), set(l.degree.cell(s)) || set(l.octave.cell(s)))
-            }
+            Param::Note => (
+                self.note_text(l, l.drum.value(s), l.degree.value(s), l.octave.value(s)),
+                set(l.degree.cell(s)) || set(l.octave.cell(s)) || set(l.drum.cell(s)),
+            ),
             Param::Velocity => (l.velocity.value(s).to_string(), set(l.velocity.cell(s))),
             Param::Length => (l.gate.value(s).to_string(), set(l.gate.cell(s))),
-            Param::Drum => {
-                let v = l.drum.value(s);
-                let named = self.project.drums(&l.dest).iter().find(|d| d.note as i16 == v);
-                let t = match named {
-                    Some(d) => d.name.clone(),
-                    None if v < 0 => "-".into(),
-                    None => note_name(v as i32),
-                };
-                (t, set(l.drum.cell(s)))
-            }
             Param::Cc => match self.presets.current(Param::Cc) {
                 Some(Value::Cc { cc, .. }) => match l.cc_lane(cc) {
                     Some(lane) => match lane.cell(s) {
@@ -1847,16 +2795,27 @@ impl App {
     fn draw_step(&self, now: u64, sc: &mut Screen) {
         let Some(p) = self.edited_pattern() else { return };
         let Some(l) = p.loops.get(self.loop_sel) else { return };
-        let playing_here = self.seq.is_running() && self.seq.current_pattern() == Some(self.edit);
-        let head = playing_here.then(|| (self.seq.pattern_step() % l.length.max(1) as u64) as usize);
+        let preview = self.preview(l);
+        let l = preview.as_ref().unwrap_or(l);
+        let at = self.seq.is_running().then(|| self.seq.step_in(self.edit)).flatten();
+        let head = at.map(|ps| (ps % l.length.max(1) as u64) as usize);
         sc.text(
             1,
             2,
-            &format!("loop {} -> {}  len {}  | pattern {} len {}  home {}", l.name, l.dest, l.length, p.name, p.length, p.home.label()),
+            &format!(
+                "loop {} -> {}  len {}{}  | pattern {} len {}  home {}",
+                l.name,
+                l.dest,
+                l.length,
+                if l.solo { "  SOLO" } else if l.mute { "  MUTE" } else { "" },
+                p.name,
+                p.length,
+                p.home.label()
+            ),
             WHITE,
             BLACK,
         );
-        let dims: Vec<String> = self.param.dims().iter().map(|d| d.label(self.presets.dim(*d))).collect();
+        let dims: Vec<String> = self.dims(self.param).iter().map(|d| d.label(self.presets.dim(*d))).collect();
         sc.text(1, 3, &dims.join("   "), YELLOW, BLACK);
         let (cols, w) = if self.wide { (16, 5) } else { (8, 10) };
         for s in 0..STEPS {
@@ -1867,8 +2826,10 @@ impl App {
             let on = l.on.value(s) != 0;
             let bg = if head == Some(s) { BLUE } else { BLACK };
             let num_fg = if !inside { BLACK | BRIGHT } else if on { GREEN | BRIGHT } else { WHITE };
+            // The focused step's number is marked: cycling presets rewrites it.
+            let (num_fg, num_bg) = if self.step_focus == Some(s) { (BLACK, YELLOW) } else { (num_fg, bg) };
             let val_fg = if !inside { BLACK | BRIGHT } else if set { WHITE | BRIGHT } else { CYAN };
-            sc.text(x, y, &format!("{:<w$}", format!("{:>2}", s + 1), w = w - 1), num_fg, bg);
+            sc.text(x, y, &format!("{:<w$}", format!("{:>2}", s + 1), w = w - 1), num_fg, num_bg);
             let t: String = text.chars().take(w - 1).collect();
             // A step that is on shows as a solid bar across its field.
             let bar = self.param == Param::On && on;
@@ -1876,6 +2837,22 @@ impl App {
             sc.text(x, y + 1, &format!("{t:<w$}", w = w - 1), val_fg, val_bg);
         }
         self.draw_selection(now, sc);
+        self.draw_euclid(sc);
+    }
+
+    fn draw_euclid(&self, sc: &mut Screen) {
+        let Some((e, field)) = self.euclid else { return };
+        let (x, y, w) = (1, MSG_ROW - 5, 60);
+        sc.frame(x, y, w, 3, "euclid", WHITE | BRIGHT, BLUE);
+        let values = [("steps", e.steps), ("pulses", e.pulses.min(e.steps)), ("rotation", e.rotation % e.steps.max(1))];
+        let mut cx = x + 2;
+        for (i, (name, v)) in values.iter().enumerate() {
+            let t = format!(" {name} {v} ");
+            let cur = i == field;
+            sc.text(cx, y + 1, &t, if cur { BLACK } else { WHITE | BRIGHT }, if cur { YELLOW } else { BLUE });
+            cx += t.len() + 2;
+        }
+        sc.text(x, y + 3, " Tab field   step keys set   Return write   Esc discard ", BLACK | BRIGHT, BLACK);
     }
 
     /// Selection line: what each F-key's parameter writes right now (and in a group, the
@@ -1883,7 +2860,7 @@ impl App {
     fn draw_selection(&self, now: u64, sc: &mut Screen) {
         for (i, prm) in Param::ALL.iter().enumerate() {
             let mut t = if *prm == Param::On { "tggl".into() } else { self.choice_label(*prm, self.presets.selected[i]) };
-            for d in prm.dims() {
+            for d in self.dims(*prm) {
                 t += &d.mark(self.presets.dim(*d));
             }
             let cur = *prm == self.param;
@@ -1922,7 +2899,7 @@ impl App {
         let prm = self.param;
         let n = self.choices(prm);
         let x = (prm.index() * 6).min(W - 12);
-        let heads: Vec<String> = match prm.dims() {
+        let heads: Vec<String> = match self.dims(prm) {
             [] => vec![prm.label().to_string()],
             ds => ds.iter().map(|d| d.label(self.presets.dim(*d))).collect(),
         };
@@ -1947,6 +2924,50 @@ impl App {
             let none = if prm == Param::Event { "(no mods)" } else { "(none)" };
             sc.text(x, MSG_ROW - 1, &format!(" {none:<10}"), WHITE, BLUE);
         }
+    }
+
+    /// The open settings box: a frame over the screen, one field per row.
+    fn draw_settings(&self, sc: &mut Screen) {
+        let Some(sel) = self.settings else { return };
+        let fields = self.settings();
+        let (x, y, w) = (18, 4, 48);
+        sc.frame(x, y, w, fields.len() + 2, &format!("{} settings", self.settings_title()), WHITE | BRIGHT, BLUE);
+        for (i, f) in fields.iter().enumerate() {
+            let cur = i == sel;
+            let line: String = format!(" {:<11} {}", f.label(), self.setting_value(*f)).chars().take(w - 2).collect();
+            sc.text(x + 1, y + 1 + i, &format!("{line:<0$}", w - 2), if cur { BLACK } else { WHITE | BRIGHT }, if cur { YELLOW } else { BLUE });
+        }
+        sc.text(x, y + fields.len() + 2, " Up/Down field   Return change   Esc close ", BLACK | BRIGHT, BLACK);
+    }
+
+    fn draw_browse(&self, sc: &mut Screen) {
+        let Some(b) = &self.browse else { return };
+        let k = self.browse_kind();
+        let rows = self.browse_rows(b);
+        let title = match (b.page, &b.folder) {
+            (Some(p), _) => format!("add {}: {}", k.name(), self.project.page_label(k, p)),
+            (None, Some(f)) => format!("add {}: {f}/", k.name()),
+            (None, None) => format!("add {}: pages", k.name()),
+        };
+        let (x, y, w) = (18, 4, 48);
+        let max = MSG_ROW - y - 3;
+        let first = b.sel.saturating_sub(max - 1);
+        let shown = rows.len().clamp(1, max);
+        sc.frame(x, y, w, shown + 2, &title, WHITE | BRIGHT, BLUE);
+        if rows.is_empty() {
+            sc.text(x + 1, y + 1, &format!("{:<1$}", " (empty page)", w - 2), WHITE, BLUE);
+        }
+        for (i, (name, _)) in rows.iter().enumerate().skip(first).take(shown) {
+            let cur = i == b.sel;
+            let line: String = format!(" {name}").chars().take(w - 2).collect();
+            sc.text(x + 1, y + 1 + i - first, &format!("{line:<0$}", w - 2), if cur { BLACK } else { WHITE | BRIGHT }, if cur { YELLOW } else { BLUE });
+        }
+        let hint = match b.page {
+            None => " Up/Down page   Return open   Esc back ",
+            Some(_) if self.view == View::Chain => " Return at the cursor   Tab after the last on its row   Esc back ",
+            Some(_) => " Up/Down select   Return add   Esc back ",
+        };
+        sc.text(x, y + shown + 2, hint, BLACK | BRIGHT, BLACK);
     }
 
     fn draw_mods(&self, sc: &mut Screen) {

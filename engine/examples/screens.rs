@@ -43,20 +43,27 @@ fn main() {
     tap(&mut a, keys::F1 + 1, 0);
     tap(&mut a, keys::END, 0);
     tap(&mut a, 3, 0);
-    show(&a, 0, "step mode, pitch drawer open");
+    show(&a, 0, "step mode, note drawer open, step 2 focused");
+    tap(&mut a, keys::F12, 0);
+    show(&a, 0, "step mode, loop settings box");
+    tap(&mut a, keys::ESC, 0);
+    tap(&mut a, keys::F1 + 7, 0);
+    for code in [keys::TAB, 4, keys::TAB, 3] {
+        tap(&mut a, code, 0);
+    }
+    show(&a, 0, "step mode, euclid 3 of 16, rotation 1 (preview)");
+    tap(&mut a, keys::ESC, 0);
     tap(&mut a, keys::ESC, 0);
     tap(&mut a, keys::ESC, 0);
     // A drum group with three voices.
-    tap(&mut a, keys::F1 + 8, 0);
+    tap(&mut a, keys::F1 + 2, 0);
     tap(&mut a, keys::ENTER, 0);
     for _ in 0..3 {
         tap(&mut a, keys::F1, 0);
         tap(&mut a, keys::ENTER, 0);
     }
-    tap(&mut a, keys::F1 + 9, 0);
-    tap(&mut a, 2, 0);
-    tap(&mut a, keys::ENTER, 0);
-    show(&a, 0, "loop list with a group");
+    tap(&mut a, keys::F1 + 6, 0);
+    show(&a, 0, "loop list with a group, last voice muted");
     for _ in 0..3 {
         tap(&mut a, keys::UP, 0);
     }
@@ -79,5 +86,15 @@ fn main() {
     tap(&mut a, keys::ESC, 0);
     tap(&mut a, keys::ESC, 0);
     tap(&mut a, keys::F1 + 3, 0);
-    show(&a, 0, "routing");
+    tap(&mut a, keys::F12, 0);
+    show(&a, 0, "routing, instrument settings box");
+    tap(&mut a, keys::ESC, 0);
+    tap(&mut a, keys::ESC, 0);
+    tap(&mut a, keys::F1 + 1, 0);
+    show(&a, 0, "chain manager");
+    tap(&mut a, keys::CIRCUMFLEX, 0);
+    tap(&mut a, keys::F1, 0);
+    show(&a, 0, "chain, add browser: pages");
+    tap(&mut a, keys::ENTER, 0);
+    show(&a, 0, "chain, add browser: patterns on main");
 }

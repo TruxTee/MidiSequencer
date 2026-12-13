@@ -33,7 +33,8 @@ BIN=target/arm-unknown-linux-gnueabihf/release/seq-engine
 D=/data/seq
 "${SSH[@]}" "mkdir -p $D/engine $D/profiles $D/incoming"
 scp -q "$BIN" routing.json "$ROOT/profiles/"*.json \
-  "$ROOT/pi/rtpmidid.ini" "$ROOT/pi/rtpmidid.service" "$ROOT/pi/seq-engine.service" "$PI:$D/incoming/"
+  "$ROOT/pi/rtpmidid.ini" "$ROOT/pi/rtpmidid.service" "$ROOT/pi/seq-engine.service" \
+  "$ROOT/pi/console-setup" "$ROOT/pi/root-install.sh" "$PI:$D/incoming/"
 "${SSH[@]}" "set -e
   cd $D/incoming
   chmod +x seq-engine
@@ -43,30 +44,17 @@ scp -q "$BIN" routing.json "$ROOT/profiles/"*.json \
   mv rtpmidid.ini ../
   for p in *.json; do mv \"\$p\" ../profiles/; done
   sync
-  # Units sit on the root filesystem: only touched when they changed. Under overlayroot the
-  # running system sees /etc through a RAM overlay; the card's root is the read-only lower
-  # layer at /media/root-ro. A changed unit goes into both, the lower one remounted
-  # writable just for the copy.
-  changed=0
-  for u in rtpmidid seq-engine; do
-    if ! cmp -s \$u.service /etc/systemd/system/\$u.service; then
-      if [ \"\$(findmnt -no FSTYPE /)\" = overlay ]; then
-        sudo mount -o remount,rw /media/root-ro
-        sudo install -m644 \$u.service /media/root-ro/etc/systemd/system/\$u.service
-        sync
-        # The read-only remount can report busy for a moment after the write.
-        for i in 1 2 3 4 5; do sudo mount -o remount,ro /media/root-ro && break; sleep 1; done
-        if ! findmnt -no OPTIONS /media/root-ro | grep -q '^ro'; then
-          echo \"card root left writable: run sudo mount -o remount,ro /media/root-ro\" >&2
-          exit 1
-        fi
-      fi
-      sudo install -m644 \$u.service /etc/systemd/system/\$u.service
-      changed=1
-    fi
-    rm \$u.service
-  done
-  if [ \$changed = 1 ]; then sudo systemctl daemon-reload; sudo systemctl enable -q rtpmidid seq-engine; fi
+  # Units, console font and the getty mask sit on the root filesystem: see root-install.sh.
+  out=\$(sudo sh root-install.sh)
+  rm root-install.sh rtpmidid.service seq-engine.service console-setup
+  if [ \"\$out\" = changed ]; then
+    sudo systemctl daemon-reload
+    sudo systemctl enable -q rtpmidid seq-engine
+    sudo systemctl stop getty@tty1
+    # getty left tty1 private; the engine writes to it through the tty group.
+    sudo chmod 620 /dev/tty1
+    sudo systemctl restart console-setup
+  fi
   sudo systemctl restart rtpmidid seq-engine
   sleep 2
   systemctl is-active rtpmidid seq-engine"
