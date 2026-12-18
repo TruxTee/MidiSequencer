@@ -1,6 +1,6 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 2.03
+**Version:** 2.04
 **Stage:** Discussion, from 2026-12-13. Next milestone: workflow and UI focus, big (owner, 2026-12-13). Earlier: build 2026-12-13 (Milestone 7: chain timelines, song grid, import folders; built and deployed 2026-12-13, owner checks pending). Earlier: build 2026-12-13 (Milestone 6: hidden IDs, Euclidean editing, adding by browsing; built and deployed 2026-12-13, owner checks pending). Earlier: discussion 2026-12-13, build 2026-12-11 (Milestone 5: inbox items of 2026-12-11 and chain swing, cue marker, key map cleanup, free grid cursor; built and deployed 2026-12-11, owner checks pending). Earlier: discussion 2026-12-11, build 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules, then Notes, loop markers, feedback fix), discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
@@ -109,6 +109,10 @@ time and then moved into section 3 or the Notes.
     its own rhythm (a Euclid that is on drives, resting between its pulses). A loop or lane
     with no active driver does not move. There is no premade list: the default is one step
     driver, which can be replaced; others can be added and ordered.
+  - Loop groups (agreed 2026-12-18): a group (e.g. a drum kit) has its own driver list, and
+    its voices follow it by default, as lanes follow their loop. A voice can have its own
+    driver list instead. Example: a remix driver on the group breaks the whole kit; a voice
+    with its own list keeps playing straight.
   - Song drivers (agreed 2026-12-18): the song holds eight named drivers, sd1..sd8. Any loop
     or lane can add one to its driver list; same on/off switch and "lowest wins" rules.
     Punching in a song driver steers every loop that lists it together, e.g. one remix
@@ -1130,6 +1134,7 @@ then removed from this list.
   top row (universal "lowest wins", 2026-12-18). Flip the rule and its test.
 
 ## Changelog
+- 2.04 (2026-12-18): Loop groups get a driver list; voices follow it by default.
 - 2.03 (2026-12-18): Differences and multipliers apply to the own value; CC lanes get the same three forms.
 - 2.02 (2026-12-18): SC locks end when their block stops; SC values absolute, difference or multiplier.
 - 2.01 (2026-12-18): Tempo: a song setting that system lanes can write as an SC.
