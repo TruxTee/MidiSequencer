@@ -1,7 +1,7 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 1.62
-**Stage:** Build, opened by the owner on 2026-12-13 (Milestone 7: chain timelines, song grid, import folders; built and deployed 2026-12-13, owner checks pending). Earlier: build 2026-12-13 (Milestone 6: hidden IDs, Euclidean editing, adding by browsing; built and deployed 2026-12-13, owner checks pending). Earlier: discussion 2026-12-13, build 2026-12-11 (Milestone 5: inbox items of 2026-12-11 and chain swing, cue marker, key map cleanup, free grid cursor; built and deployed 2026-12-11, owner checks pending). Earlier: discussion 2026-12-11, build 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules, then Notes, loop markers, feedback fix), discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
+**Version:** 2.03
+**Stage:** Discussion, from 2026-12-13. Next milestone: workflow and UI focus, big (owner, 2026-12-13). Earlier: build 2026-12-13 (Milestone 7: chain timelines, song grid, import folders; built and deployed 2026-12-13, owner checks pending). Earlier: build 2026-12-13 (Milestone 6: hidden IDs, Euclidean editing, adding by browsing; built and deployed 2026-12-13, owner checks pending). Earlier: discussion 2026-12-13, build 2026-12-11 (Milestone 5: inbox items of 2026-12-11 and chain swing, cue marker, key map cleanup, free grid cursor; built and deployed 2026-12-11, owner checks pending). Earlier: discussion 2026-12-11, build 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules, then Notes, loop markers, feedback fix), discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
 
@@ -41,6 +41,78 @@ A home-built MIDI step sequencer running on a Raspberry Pi.
 ## 2a. Inbox (owner, unsorted)
 Ideas as the owner drops them, in arrival order, recorded as said. Each is discussed one at a
 time and then moved into section 3 or the Notes.
+- 2026-12-18: Loop editing modes as layers that are switched in and play together, each with
+  its own length and restart on/off: step grid (the step editor), Euclid (length, pulses,
+  rotation). Example: a 16-step bassline plus Euclid 7,4,0 ghost notes. Grown into: loops
+  have drivers and generators assigned to lanes. A step clock driver per loop is mandatory
+  and drives the steps; more drivers can be added (Euclids, half tempo, ...) and assigned to
+  lanes. Generators are small scripts that produce a value per step when called, assigned to
+  lanes. Reverses "Euclid written once" if adopted.
+  - Agreed 2026-12-18: generator scripts are available everywhere (library). Drivers and
+    generator instances are always children of the loop (owner, 2026-12-18; replaces
+    "instances in the pattern"). A pattern still sounds the same wherever it is placed.
+    Sharing one generator between loops goes through the song's modulation matrix: one lane
+    sends into an input, others take the output.
+  - Confirmed 2026-12-18: both drivers and generators in the loop. Each pattern gets an
+    internal 4 x 4 matrix for sharing between its own loops, so the pattern stays
+    self-contained. Same rules as the song matrix (gain on send and take, one source lane
+    per input, loops refused on edit and on write, crossings settable from system lanes).
+    Buses named pin1..pin4 and pout1..pout4 (agreed 2026-12-18).
+  - A loop can have more than one lane for the same parameter, e.g. two note-pitch lanes:
+    the step grid's bassline and Euclid ghost notes (owner, 2026-12-18). Lanes are ordered
+    (move up/down). In mono situations the lowest lane takes precedence. Instrument
+    definitions get a mono/poly setting.
+  - A generator advances only when its lane's driver fires (agreed 2026-12-18). On a step
+    clock lane once per step; on a Euclid-driven lane only on the pulses.
+  - Refined (owner, 2026-12-18): each generator has a setting "advance on step or on pulse":
+    on step it moves with the loop's step clock, on pulse only when its lane's driver fires.
+  - Modulators become generators (agreed 2026-12-18): today's modulators (sine, triangle,
+    saw up/down, square, random sample & hold; rate, depth, offset, retrigger, seed) become
+    the LFO generator; existing ones carry over. Randomizer and Turing Machine join it.
+  - Randomizer generator: a new seeded value in a set range each time it advances.
+    Generators keep
+    state between calls; random ones use the lanes' seeded source (Reseed), so a song
+    replays the same from the same seed.
+  - Example, Turing Machine generator: a loop of bits (length setting) that moves one place
+    per call; a change probability flips the bit coming round (0 locked, middle mutates,
+    full locks at double length). The bits read as a number 0..1, range-converted to the
+    lane (e.g. degrees of the song's scale). On a Euclid-driven degree lane this gives
+    rhythm from the Euclid and an evolving melody from the register: the postponed
+    "rhythm and pitch decoupled" idea, with no new concept.
+- 2026-12-18: Note effects after the step's output, e.g. an echo (MIDI delay): time,
+  repeats, velocity drop per repeat, optional pitch step. Ratchets are its in-step relative.
+  Owner agrees in principle. Echo times are free: added notes use the timed queue, not
+  the 6 ticks.
+  - Concept (agreed 2026-12-18): a note effect is a small script that takes the notes a
+    loop sends on a step and returns notes (changed, added, also later, or dropped).
+    Scripts in the library, instances children of the loop. A loop has an ordered chain of
+    them, processed top to bottom as signal flow (like inserts; the one place where order
+    is not "lowest wins", since nothing collides). Each has an on/off switch, so it can be
+    punched in. Runs as stage 6, after the step's output, within the queue budget.
+  - Candidates: echo, chance (drop with a probability), chord (add scale degrees above),
+    transpose, arpeggiator (spreads the notes of a step over time, holding them until the
+    next notes arrive).
+- 2026-12-18: Loop-breaker: glitches and reshuffles a loop, punch-in effect (owner). Fits as
+  a driver: it changes which step plays (repeat, reverse, jump), not the values, and takes
+  over from the step clock while punched in.
+  - It can play any step at any moment, in any order, and in bursts inside a step (e.g. 1/64)
+    through the same timed queue as ratchets (up to 8 hits per step). On release the step
+    clock takes over at the position it would have reached anyway.
+  - Drivers are a list too (owner, 2026-12-18): a loop has an ordered list of drivers, the
+    step clock at the top. Example: a normal loop on the step clock, a remix driver below it;
+    punched in it takes over, on release the step clock is back. Lowest row takes
+    precedence, as everywhere.
+  - Every lane's default driver is the loop's; other drivers can be assigned to a lane, and
+    each lane's assignments are ordered the same way.
+  - Clarified (owner, 2026-12-18): every driver has an active switch (on/off, e.g. toggled
+    by a punch-in), independent of pulses. The lowest driver whose switch is on drives, with
+    its own rhythm (a Euclid that is on drives, resting between its pulses). A loop or lane
+    with no active driver does not move. There is no premade list: the default is one step
+    driver, which can be replaced; others can be added and ordered.
+  - Song drivers (agreed 2026-12-18): the song holds eight named drivers, sd1..sd8. Any loop
+    or lane can add one to its driver list; same on/off switch and "lowest wins" rules.
+    Punching in a song driver steers every loop that lists it together, e.g. one remix
+    punch-in for drums and bass. Not a matrix: drivers carry steps, not values.
 
 ## 3. Intent beyond the BCR32 sequencer
 The feature set is open-ended on purpose. Finding the workflow is a long creative process.
@@ -314,6 +386,23 @@ Known directions:
     in one window: it sends key presses and releases to the Pi and shows the screen the Pi
     sends back, over one network connection. The engine treats remote and local keys alike.
 - Modulation matrix (direction 2026-12-13, not scheduled; owner: "maybe at some point"):
+  - Lives in the song, for cross-modulation between what plays (owner, 2026-12-18).
+    Generators inside patterns are a separate thing (see Inbox, 2026-12-18).
+  - Shape (owner, 2026-12-18; replaces "every lane to every lane" below): a fixed 8 x 8
+    matrix with named inputs in1..in8 and outputs out1..out8. Crossings -1 .. 1; values are
+    range-converted automatically.
+    - Any lane can send into one input, with a gain (default 1). Each input takes one source
+      lane only.
+    - Any lane can take any output, with a gain as modifier. An output can feed any number of
+      lanes.
+    - Loops and patterns refer to inputs and outputs by name, like buses, so any pattern can
+      use them.
+    - Feedback (agreed 2026-12-18): an edit that closes a loop (a lane's send coming back to
+      it through the matrix) is refused, with the path shown. Same rule as below.
+    - The matrix is a child of the song (owner, 2026-12-18). System lanes can set crossings
+      per step, e.g. the event (1, 5, 0.75): in1 to out5 at 0.75.
+    - Such events are checked for loops when written into the lane (agreed 2026-12-18), with
+      the same refusal and path message. Playback never needs the check.
   - A creative tool. Pretty much every value in lanes (MIDI and system) can modulate any other.
   - A real matrix: sources x destinations, an amount of -1 .. 1 per crossing.
   - Automatic range adaptation: the amount scales to each destination's own range.
@@ -336,6 +425,44 @@ Known directions:
   - Steps is the length of the Euclid figure only. The figure is written repeated across the
     loop; the loop length stays a separate loop setting. If the loop length is not a multiple
     of Steps, the last figure is cut at the loop end (e.g. 5 + 5 + 5 + 1 in 16 steps).
+- Euclid for melody (intent agreed 2026-12-16, details open, not scheduled). To be revisited:
+  the owner found the 2026-12-16 talk too hectic and overcomplicated (2026-12-18). Everything
+  below is provisional until then. All three:
+  - Euclid on any lane: the pulses get a value (e.g. octave +1 on E(3,8)), not only On.
+    Overlay: the pulses write their value, every other step keeps what it had (agreed
+    2026-12-16). To start clean, clear the lane first.
+  - The On lane overlays too (agreed 2026-12-16): pulses turn steps On, steps already On stay
+    On, so figures stack (E(3,8) over E(4,16)). This changes Milestone 6, where Return
+    turned every other step Off.
+  - Lane and value (agreed 2026-12-16): F8 writes to the parameter shown in the step editor,
+    with its selected preset, as if the step keys were pressed at the pulses. One value per
+    figure; alternating values take two runs with different rotations.
+  - Written once (agreed 2026-12-16): Return writes the steps; the figure is not kept. Live
+    movement (e.g. a sweeping rotation) comes later through the modulation matrix.
+  - Figures layered: several lanes each with their own figure and rotation; the melody comes
+    from where they overlap.
+  - Rhythm and pitch decoupled: each pulse takes the next note from a short note list, like a
+    gate pattern clocking a separate step sequencer. 5 pulses over 3 notes repeat every 15.
+    This is a new engine concept: the note no longer belongs to a step. Discussion postponed
+    by the owner (2026-12-16).
+- Scala tunings and pitch bend output (intent agreed 2026-12-18, not scheduled):
+  - A song's scale can be a loaded Scala file (.scl), next to the built-in scales. Degrees
+    pick its steps; the octave lane moves by its repeat interval.
+  - Degrees are unrestricted: they reach every step of the file, so a full 128-tone list
+    without octave repeat (Colundi) plays complete. For such a list the octave lane has no
+    use.
+  - Instrument setting "tune by pitch bend" with a bend range: the engine sends the nearest
+    MIDI note plus the bend to the exact frequency. Mono per channel; works on any synth with
+    pitch bend. Off: plain notes, for synths that load the Scala file themselves, and drums.
+  - Mono only for now (owner, 2026-12-18). Polyphonic tuning through MPE output (one channel
+    per note, e.g. Shrub on the M-VAVE FM-1) was looked at and set aside.
+  - Background: Colundi (Grant Wilson-Claridge, used by Aleksi Perälä) is 128 absolute
+    frequencies; Tubbutec publishes it as a Scala file. A handful of its tones plus their
+    octaves makes an ordinary octave-repeating scale.
+  - Idea (owner, 2026-12-18): Scala files measured from a real instrument, e.g. one gamelan
+    ensemble's slendro or pelog. Ear-tuned traditions differ per instrument, so a file
+    captures one instrument's tuning. Paired detuned voices (Balinese ombak, the beating
+    shimmer) could come from two instruments with slightly different files.
 - Element references and names (agreed 2026-12-13, not scheduled):
   - All elements are named, so grid names (e.g. a2, b4) are not needed. Pages need not be
     grids; technically lists would do. The owner likes the grid view, so it may stay as a view.
@@ -403,6 +530,55 @@ Known directions:
 - General direction (owner, 2026-12-13): the sequencer may become powerful and feature-heavy,
   but the main workflow stays lean, creative and simple. Detail goes one level deeper. The
   balance between the two is decided carefully, case by case.
+- Precedence, universal architecture decision (owner, 2026-12-18): where values collide in a
+  mono situation, order decides and the lowest entry wins. This holds at every level: lanes
+  for the same parameter inside a loop, and loops sending to the same mono instrument
+  inside a pattern. Lanes and loops can be moved up and down to set the order.
+  - Why: top entries hold the longer, standard idea; entries below add the variations, so
+    the variation is heard where they collide.
+  - The chain timeline follows it too: on equal start steps the bottom row wins (flipped
+    from Milestone 7's top row; see Notes).
+- Every setting is reachable from system lanes (owner, 2026-12-18): practically every setting
+  in the system (drivers, generators, note effects, matrices, instruments, ...) can be set
+  from a system lane at any step, with ramping like a CC. Since lanes can take matrix
+  outputs, this is also how modulation reaches settings (e.g. an LFO turning a Euclid's
+  rotation). No separate mechanism.
+  - System lanes can be added to any loop. Each holds any number of system controllers
+    (SC, the system's counterpart of a MIDI CC). SCs of the same type from all system lanes
+    are merged. SCs can drive MIDI CCs and CCs can drive SCs, with automatic range
+    conversion (owner, 2026-12-18).
+  - Merge rule (agreed 2026-12-18): when same-type SCs set different values on the same
+    step, the lowest entry wins; values are not mixed. Between collisions the last value
+    holds.
+  - The tempo SC is owned by the song (owner, 2026-12-18): tempo is a song setting, and like
+    every setting it is also an SC, so system lanes can write it (collisions: lowest wins).
+  - Locks (agreed 2026-12-18): any SC write can be a lock, a temporary change. While the lock
+    holds, the setting follows the lane; the lock ends when the block that wrote it stops
+    playing, and the setting returns to its own value. Example: a breakdown pattern ramps
+    the tempo down, the next pattern starts at the song tempo.
+  - Value forms (owner, 2026-12-18): where it makes sense, an SC value is absolute, a
+    difference (+0.3, -21) or a multiplier (*1.05, *0.75).
+  - Differences and multipliers apply to the setting's own value, never to the current
+    value, so a loop sounds the same on every pass (agreed 2026-12-18).
+  - MIDI CC lanes get the same three forms (owner, 2026-12-18); their reference is the
+    lane's default value.
+- Step evaluation order (agreed 2026-12-18): every step is computed completely before anything
+  goes out.
+  1. Drivers decide which lanes fire on this step.
+  2. Generators compute their values.
+  3. Matrices: the pattern's 4 x 4, then the song's 8 x 8, in the fixed order worked out on
+     each edit (loops are refused, so it always exists).
+  4. Lanes combine: gains, "lowest wins" for collisions, clamp to each parameter's range.
+  5. Output in one burst at the same timestamp: CCs and pitch bend (including Scala tuning
+     bend) first, then note on.
+  A time offset for CCs, for synths that lag, only if a real synth shows the problem.
+- Key roles, the same on every screen (owner, 2026-12-16, for the workflow and UI milestone):
+  - `^`: new. Creates whatever can be created in the current context. In preset lists it
+    creates a new preset (today Return does that); Return edits the selected preset's value.
+  - Open: whether `^` also adds an existing element to a chain or song (today F1 Add).
+  - Return: deeper. Open, edit, enter.
+  - Esc: back. Leave, close.
+  - Del: delete, clear.
 
 Consequence: the core must make new ideas cheap to try. Extensibility is a first-class requirement.
 
@@ -950,8 +1126,51 @@ then removed from this list.
 - Pi clock after boot: the Zero has no battery clock and the read-only root keeps the saved time
   from advancing, so the clock starts at the last writable boot until network time corrects it.
   Log timestamps from the first seconds after boot are wrong. Harmless for the music.
+- Chain timeline tie-break: per instrument, on equal start steps the bottom row wins, not the
+  top row (universal "lowest wins", 2026-12-18). Flip the rule and its test.
 
 ## Changelog
+- 2.03 (2026-12-18): Differences and multipliers apply to the own value; CC lanes get the same three forms.
+- 2.02 (2026-12-18): SC locks end when their block stops; SC values absolute, difference or multiplier.
+- 2.01 (2026-12-18): Tempo: a song setting that system lanes can write as an SC.
+- 2.00 (2026-12-18): The tempo SC is owned by the song.
+- 1.99 (2026-12-18): Same-type SC collisions: lowest wins.
+- 1.98 (2026-12-18): System lanes hold system controllers (SC); same-type SCs merge; SC and CC drive each other.
+- 1.97 (2026-12-18): Every setting reachable from system lanes, with CC-like ramping.
+- 1.96 (2026-12-18): Note effects: loop insert chain, top to bottom, on/off switch; arpeggiator among them.
+- 1.95 (2026-12-18): Song drivers sd1..sd8 that loops and lanes can list.
+- 1.94 (2026-12-18): Drivers have an on/off switch; lowest switched-on driver drives; default one step driver.
+- 1.93 (2026-12-18): Loop-breaker bursts; ordered driver lists per loop and per lane.
+- 1.92 (2026-12-18): Inbox: note effects (echo) and the punch-in loop-breaker.
+- 1.91 (2026-12-18): Modulators become generators; generators advance on step or on pulse; randomizer.
+- 1.90 (2026-12-18): Generators advance on their lane's driver; Turing Machine generator as example.
+- 1.89 (2026-12-18): Step evaluation order: drivers, generators, matrices, combine, output CCs before note on.
+- 1.88 (2026-12-18): Lowest wins everywhere, with the reason; chain tie-break flip added to Notes.
+- 1.87 (2026-12-18): Universal precedence: in mono collisions the lowest entry wins, for lanes and loops.
+- 1.86 (2026-12-18): Several lanes per parameter, ordered, lowest wins in mono; instruments get mono/poly.
+- 1.85 (2026-12-18): Pattern matrix 4 x 4, same rules as the song matrix, buses pin and pout.
+- 1.84 (2026-12-18): Both in the loop confirmed; each pattern gets an internal 4 x 4 matrix.
+- 1.83 (2026-12-18): Drivers and generator instances are children of the loop.
+- 1.82 (2026-12-18): System lane matrix events are checked for loops on write.
+- 1.81 (2026-12-18): Matrix is a child of the song; system lane events set crossings.
+- 1.80 (2026-12-18): 8 x 8 matrix keeps loop refusal on edit.
+- 1.79 (2026-12-18): Modulation matrix: fixed 8 x 8, in1..in8 and out1..out8, lanes send and receive with gain.
+- 1.78 (2026-12-18): Generator scripts everywhere, instances in the pattern; modulation matrix lives in the song.
+- 1.77 (2026-12-18): Inbox: loop drivers and generators assigned to lanes.
+- 1.76 (2026-12-18): Scala tuning stays mono for now; MPE output set aside.
+- 1.75 (2026-12-18): Idea: Scala files measured from a real instrument (gamelan).
+- 1.74 (2026-12-18): Intent: Scala scales with unrestricted degrees, pitch bend tuning per instrument.
+- 1.73 (2026-12-18): Euclid for melody marked provisional; the talk is to be revisited.
+- 1.72 (2026-12-16): Return in a preset list edits the selected preset.
+- 1.71 (2026-12-16): ^ creates new presets; ^ for adding to chain or song left open.
+- 1.70 (2026-12-16): Key roles for the UI milestone: ^ new, Return deeper, Esc back, Del delete.
+- 1.69 (2026-12-16): Euclid decoupled note list: discussion postponed.
+- 1.68 (2026-12-16): Euclid figures are written once; live movement via the matrix later.
+- 1.67 (2026-12-16): Euclid writes the shown parameter with its selected preset.
+- 1.66 (2026-12-16): Euclid on the On lane overlays too; changes Milestone 6 behaviour.
+- 1.65 (2026-12-16): Euclid on a lane overlays: steps between pulses keep their values.
+- 1.64 (2026-12-16): Euclid for melody: all three uses wanted (any lane, layered, decoupled note list).
+- 1.63 (2026-12-13): back to discussion; next milestone is a big workflow and UI milestone.
 - 1.62 (2026-12-13): Milestone 7 built and deployed.
 - 1.61 (2026-12-13): Milestone 7: jumps by grid cell; no open points left.
 - 1.60 (2026-12-13): Milestone 7: block defined; Shift + arrows move a block by one cell.
