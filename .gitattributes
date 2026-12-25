@@ -4,3 +4,4 @@
 *.ini eol=lf
 *.patch eol=lf
 pi/console-setup eol=lf
+*.psf binary

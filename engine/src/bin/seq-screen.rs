@@ -3,12 +3,13 @@
 //! The Pi console uses a 12 x 24 font, so the panel holds (width / 12) x (height / 24) cells
 //! and the engine's 85 x 32 screen fills it. Two views, switched with Ctrl+R: the
 //! panel's pixels one to one, or the panel at its physical size on this PC screen.
-//! Ctrl+Q quits.
+//! Ctrl+Q quits. Glyphs come from the Pi's own console font (pi/seq-terminus24x12.psf).
 //! Usage: seq-screen [host[:port]] [--res 1024x768] [--diag 9.7] [--pc-diag 14] [--real]
 
 #[cfg(windows)]
 mod win {
     use seq_engine::keys::{KeyEvent, KeyKind};
+    use seq_engine::psf::Font;
     use seq_engine::screen::{COLS as W, H};
     use seq_engine::term::{real_size, Term};
     use std::ffi::c_void;
@@ -22,6 +23,7 @@ mod win {
 
     const CELL_W: u32 = 12;
     const CELL_H: u32 = 24;
+    const FONT: &[u8] = include_bytes!("../../../pi/seq-terminus24x12.psf");
     const WM_DESTROY: u32 = 0x0002;
     const WM_PAINT: u32 = 0x000F;
     const WM_ERASEBKGND: u32 = 0x0014;
@@ -101,6 +103,22 @@ mod win {
         reserved: [u8; 32],
     }
 
+    #[repr(C)]
+    struct BitmapInfo {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bit_count: u16,
+        compression: u32,
+        size_image: u32,
+        x_ppm: i32,
+        y_ppm: i32,
+        clr_used: u32,
+        clr_important: u32,
+        colors: [u32; 1],
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetProcessDpiAwarenessContext(ctx: isize) -> i32;
@@ -121,23 +139,13 @@ mod win {
         fn ShowWindow(h: Handle, cmd: i32) -> i32;
         fn GetSystemMetrics(i: i32) -> i32;
         fn GetKeyState(vk: i32) -> i16;
-        fn FillRect(hdc: Handle, r: *const Rect, brush: Handle) -> i32;
         fn LoadCursorW(inst: Handle, name: *const u16) -> Handle;
     }
 
     #[link(name = "gdi32")]
     unsafe extern "system" {
-        fn CreateCompatibleDC(hdc: Handle) -> Handle;
-        fn CreateCompatibleBitmap(hdc: Handle, w: i32, h: i32) -> Handle;
-        fn SelectObject(hdc: Handle, obj: Handle) -> Handle;
-        fn DeleteObject(obj: Handle) -> i32;
-        fn DeleteDC(hdc: Handle) -> i32;
-        fn BitBlt(dst: Handle, x: i32, y: i32, w: i32, h: i32, src: Handle, sx: i32, sy: i32, rop: u32) -> i32;
-        fn GetStockObject(i: i32) -> Handle;
-        fn CreateFontW(h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32, underline: u32, strike: u32, charset: u32, out_prec: u32, clip_prec: u32, quality: u32, pitch: u32, face: *const u16) -> Handle;
-        fn SetTextColor(hdc: Handle, c: u32) -> u32;
-        fn SetBkColor(hdc: Handle, c: u32) -> u32;
-        fn ExtTextOutW(hdc: Handle, x: i32, y: i32, opts: u32, r: *const Rect, s: *const u16, n: u32, dx: *const i32) -> i32;
+        fn SetStretchBltMode(hdc: Handle, mode: i32) -> i32;
+        fn StretchDIBits(hdc: Handle, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, bits: *const c_void, info: *const BitmapInfo, usage: u32, rop: u32) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -229,55 +237,57 @@ mod win {
         }
     }
 
+    /// A palette colour as a 32-bit DIB pixel (blue in the low byte).
     fn rgb(i: u8) -> u32 {
         let (r, g, b) = PALETTE[i as usize & 15];
-        r as u32 | (g as u32) << 8 | (b as u32) << 16
+        b as u32 | (g as u32) << 8 | (r as u32) << 16
     }
 
     fn paint(hwnd: Handle) {
-        let scale = {
+        let panel = {
             let g = SETUP.lock().unwrap();
             let Some(s) = g.as_ref() else { return };
-            client_size(s).0 as f64 / s.panel.0 as f64
+            s.panel
+        };
+        // The panel's pixels drawn from the console font, then scaled into the window in one go.
+        let (pw, ph) = (panel.0 as usize, panel.1 as usize);
+        let mut px = vec![0u32; pw * ph];
+        if let (Some(t), Some(font)) = (TERM.lock().unwrap().as_ref(), Font::parse(FONT)) {
+            let (cw, ch) = (CELL_W as usize, CELL_H as usize);
+            for y in 0..H.min(ph / ch) {
+                for x in 0..W.min(pw / cw) {
+                    let c = t.cell(x, y);
+                    let (fg, bg) = (rgb(c.fg), rgb(c.bg));
+                    for gy in 0..ch.min(font.height) {
+                        let row = (y * ch + gy) * pw + x * cw;
+                        for gx in 0..cw.min(font.width) {
+                            px[row + gx] = if font.lit(c.ch, gx, gy) { fg } else { bg };
+                        }
+                    }
+                }
+            }
+        }
+        let info = BitmapInfo {
+            size: 40,
+            width: pw as i32,
+            height: -(ph as i32), // top-down rows
+            planes: 1,
+            bit_count: 32,
+            compression: 0,
+            size_image: 0,
+            x_ppm: 0,
+            y_ppm: 0,
+            clr_used: 0,
+            clr_important: 0,
+            colors: [0],
         };
         let mut ps = PaintStruct { hdc: std::ptr::null_mut(), erase: 0, paint: Rect::default(), restore: 0, inc_update: 0, reserved: [0; 32] };
         let mut rc = Rect::default();
         unsafe {
             let hdc = BeginPaint(hwnd, &mut ps);
             GetClientRect(hwnd, &mut rc);
-            // Drawn off screen first, then copied in one go: no flicker.
-            let mem = CreateCompatibleDC(hdc);
-            let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-            let old_bmp = SelectObject(mem, bmp);
-            FillRect(mem, &rc, GetStockObject(4)); // black brush
-            let px = |n: u32| (n as f64 * scale).round() as i32;
-            let face = wide("Consolas");
-            // Quality 5: ClearType; pitch 0x31: fixed pitch, modern family.
-            let font = CreateFontW(px(CELL_H), px(CELL_W), 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0x31, face.as_ptr());
-            let old_font = SelectObject(mem, font);
-            if let Some(t) = TERM.lock().unwrap().as_ref() {
-                for y in 0..H {
-                    for x in 0..W {
-                        let c = t.cell(x, y);
-                        let r = Rect {
-                            left: px(x as u32 * CELL_W),
-                            top: px(y as u32 * CELL_H),
-                            right: px((x as u32 + 1) * CELL_W),
-                            bottom: px((y as u32 + 1) * CELL_H),
-                        };
-                        SetTextColor(mem, rgb(c.fg));
-                        SetBkColor(mem, rgb(c.bg));
-                        let ch = [c.ch as u16];
-                        ExtTextOutW(mem, r.left, r.top, 0x2 | 0x4, &r, ch.as_ptr(), 1, std::ptr::null());
-                    }
-                }
-            }
-            BitBlt(hdc, 0, 0, rc.right, rc.bottom, mem, 0, 0, 0x00CC_0020);
-            SelectObject(mem, old_font);
-            DeleteObject(font);
-            SelectObject(mem, old_bmp);
-            DeleteObject(bmp);
-            DeleteDC(mem);
+            SetStretchBltMode(hdc, 3); // COLORONCOLOR: crisp pixels when scaled
+            StretchDIBits(hdc, 0, 0, rc.right, rc.bottom, 0, 0, pw as i32, ph as i32, px.as_ptr().cast(), &info, 0, 0x00CC_0020);
             EndPaint(hwnd, &ps);
         }
     }

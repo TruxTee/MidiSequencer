@@ -2,7 +2,8 @@
 shade U+2593 (the light shade inverted: 25 % lit becomes 75 % lit) and the bars U+2581..2587
 (the lowest 1..7 eighths of the cell lit) for the velocity signs. They take the slots of
 Cyrillic letters the screen never shows.
-Usage: python make-font.py Uni2-Terminus24x12.psf.gz seq-terminus24x12.psf.gz"""
+Usage: python make-font.py Uni2-Terminus24x12.psf.gz seq-terminus24x12.psf
+The output stays uncompressed: setfont loads it, and seq-screen draws its glyphs."""
 import gzip
 import struct
 import sys
@@ -44,5 +45,5 @@ for ch, glyph in new:
     table[i] = ch.encode("utf-8")
 
 out = d[:hs] + b"".join(glyphs) + b"".join(e + b"\xff" for e in table)
-with gzip.open(dst, "wb") as f:
+with open(dst, "wb") as f:
     f.write(out)

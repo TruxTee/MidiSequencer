@@ -15,7 +15,7 @@ WorkingDirectory=/data/seq/engine
 # A masked getty leaves tty1 private (root only) at every boot; "+" runs this as root.
 ExecStartPre=+/bin/chmod 620 /dev/tty1
 # Terminus plus the dark shade it lacks (pi/make-font.py), for the velocity signs.
-ExecStartPre=-+/usr/bin/setfont -C /dev/tty1 /data/seq/fonts/seq-terminus24x12.psf.gz
+ExecStartPre=-+/usr/bin/setfont -C /dev/tty1 /data/seq/fonts/seq-terminus24x12.psf
 ExecStart=/data/seq/engine/seq-engine --data /data/seq --profile /data/seq/profiles/pcr32.json --tty /dev/tty1 --keyboard auto
 SupplementaryGroups=tty
 # Real-time scheduling: on the single-core Zero the engine then wakes on time even while

@@ -6,6 +6,7 @@ pub mod midi;
 pub mod model;
 pub mod ports;
 pub mod presets;
+pub mod psf;
 pub mod remote;
 pub mod sequencer;
 pub mod screen;
