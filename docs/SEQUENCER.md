@@ -1,6 +1,6 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 2.76
+**Version:** 2.77
 **Stage:** Build, opened 2026-12-25 (owner: "full build. discussion finished, start building"): Milestone 8, the big rewrite with the full architecture (section 6f); scope approved 2026-12-25, built and deployed 2026-12-25, owner checks pending. Earlier: discussion 2026-12-13 to 2026-12-25 (interface rework, coding rules). Earlier: build 2026-12-13 (Milestone 7: chain timelines, song grid, import folders; built and deployed 2026-12-13, owner checks pending). Earlier: build 2026-12-13 (Milestone 6: hidden IDs, Euclidean editing, adding by browsing; built and deployed 2026-12-13, owner checks pending). Earlier: discussion 2026-12-13, build 2026-12-11 (Milestone 5: inbox items of 2026-12-11 and chain swing, cue marker, key map cleanup, free grid cursor; built and deployed 2026-12-11, owner checks pending). Earlier: discussion 2026-12-11, build 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules, then Notes, loop markers, feedback fix), discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
@@ -1417,9 +1417,36 @@ Choices made during the build, for owner review:
   step's gate, or sets and clears a cell.
 - Deploy: the old state and library were moved aside (state.before-m8.json,
   library.before-m8); the library rig "default" holds track1-track4 on Laptop, channels 1-4.
-Found on the Pi, not fixed (existed before): tty1 loses the engine's write permission at
-reboot (the deploy only fixes it when a unit file changes); no keyboard was found; the card
-root's read-only remount took over five minutes after this deploy wrote a unit.
+Found on the Pi, not fixed (existed before): no keyboard was found; the card root's
+read-only remount took over five minutes after this deploy wrote a unit.
+
+Follow-ups, 2026-12-25 (owner requests after the first check):
+- tty1 permission: a masked getty leaves /dev/tty1 root-only at every boot. The engine unit
+  now sets it (`ExecStartPre=+/bin/chmod 620 /dev/tty1`); the deploy no longer does. Verified
+  after a reboot.
+- F-key row: twelve fixed slots of seven columns, each label above its key ("1On", "6Rtch").
+  Slots without a function stay empty; F12 shows "props". The selected preset shows only in
+  the right slice, marked `>`.
+- Library: rig "default" is the test setup: drums (Laptop, ch 10, poly, Sub Analog Drums map
+  of 17 sounds), bass (Laptop, ch 2, mono), lead (Laptop, ch 3, poly). The old track1-track4
+  rig is "tracks".
+- Drum maps on F2: on a loop whose instrument has a drum map, F2 cycles the map's sounds
+  instead of the Note presets, and step keys write the sound's MIDI note. The right slice
+  lists the map. Steps show the sound's name cut to three characters; typed values take a
+  name or a MIDI note; encoders turn a drum note through 0..127. A new loop or voice on a
+  drum instrument, and a loop whose destination changes to one, gets the map's first sound
+  as its note default unless the default already plays a sound of the map. Known gap:
+  changing back to a melodic instrument keeps the drum note as the default degree.
+
+Not built yet (state 2026-12-25): the demo project; undo (never designed); the script
+interpreter (later, as planned); controller buttons other than the encoders, start/stop,
+footswitch 1 and tempo; feedback refusal for system lanes writing matrix crossings (bounded
+passes instead); system controllers ramp only through generators; CC-to-system range
+conversion only through matrix sends and takes; one take per lane in matrix links; library
+imports always on page 0 without folder labels; loop property "group" is read-only; remix
+driver without reverse and "resume where it would be"; the off-screen playhead arrow only on
+the chain screen; Tab does nothing on the project, song and pattern screens; tune by pitch
+bend is not limited to mono instruments.
 
 ## 7. Device mapping layer (agreed 2026-11-18)
 Hardware details (BCR32 included) are unknown, so the engine never sees raw device MIDI.
@@ -1447,6 +1474,7 @@ then removed from this list.
   Log timestamps from the first seconds after boot are wrong. Harmless for the music.
 
 ## Changelog
+- 2.77 (2026-12-25): 6f follow-ups: tty1 permission in the unit, fixed F-key slots, test rig, drum maps on F2; not-built list.
 - 2.75 (2026-12-25): Build stage opened: Milestone 8, full rewrite; scope and defaults proposed.
 - 2.76 (2026-12-25): Milestone 8 built and deployed; build choices and Pi findings listed in 6f.
 - 2.74 (2026-12-25): Big rewrite decided: model and interface rewritten, sequencer timing core kept.

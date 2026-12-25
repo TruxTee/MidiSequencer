@@ -325,7 +325,7 @@ impl App {
             LaneKind::Sc(sc) => self.sc_def_at(p, r, sc),
             _ => None,
         };
-        let v = if text.is_empty() { None } else { parse_cell(kind, text, def) };
+        let v = if text.is_empty() { None } else { parse_cell(kind, text, def, &self.voice_drums(p, r)) };
         if v.is_none() && !text.is_empty() {
             self.say("value not readable or out of range");
             return;

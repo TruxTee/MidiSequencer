@@ -471,7 +471,13 @@ impl App {
             self.overlays.push(Overlay::library(&[Shelf::Loop, Shelf::Group], Place::Item(id, row)));
             return;
         }
-        let inst = self.project.rig.first().map(|i| i.name.clone()).unwrap_or_default();
+        let inst = self.project.rig.first().cloned();
+        let sent = |mut l: Loop| {
+            if let Some(i) = &inst {
+                l.send_to(i);
+            }
+            l
+        };
         let Some(p) = self.project.patterns.get_mut(id) else { return };
         if p.voice_count() >= MAX_LOOPS {
             self.say(format!("a pattern holds at most {MAX_LOOPS} loops"));
@@ -496,7 +502,7 @@ impl App {
         };
         let view = match (what, in_group) {
             (0, Some((i, v))) => {
-                let voice = Group::voice(&free("voice1"), &inst, len);
+                let voice = sent(Group::voice(&free("voice1"), "", len));
                 let Some(g) = p.group_mut(i) else { return };
                 g.voices.insert(v.min(g.voices.len()), voice);
                 View::Loop(id, LoopRef { item: i, voice: Some(v.min(g.voices.len() - 1)) })
@@ -507,11 +513,11 @@ impl App {
                     PRow::Item(i) | PRow::Voice(i, _) => i + 1,
                 };
                 if what == 0 {
-                    p.items.insert(at, Item::Loop(Loop::new(&free("loop1"), &inst, len)));
+                    p.items.insert(at, Item::Loop(sent(Loop::new(&free("loop1"), "", len))));
                     View::Loop(id, LoopRef { item: at, voice: None })
                 } else {
                     let mut g = Group::new(&free("group1"));
-                    g.voices.push(Group::voice(&free("voice1"), &inst, len));
+                    g.voices.push(sent(Group::voice(&free("voice1"), "", len)));
                     p.items.insert(at, Item::Group(g));
                     View::Group(id, at)
                 }

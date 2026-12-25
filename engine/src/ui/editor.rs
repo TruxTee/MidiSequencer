@@ -51,6 +51,23 @@ impl App {
         self.project.patterns.get_mut(p)?.get_mut(r)
     }
 
+    /// The drum map of editor voice `vi`; empty for a melodic instrument.
+    fn drums(&self, vi: usize) -> &[DrumSound] {
+        self.voice(vi).and_then(|l| self.project.instrument(&l.instrument)).map_or(&[], |i| i.drums.as_slice())
+    }
+
+    /// The drum map of the loop at `r`, for overlays that edit it by reference.
+    pub(super) fn voice_drums(&self, p: Id, r: LoopRef) -> Vec<DrumSound> {
+        let l = self.project.patterns.get(p).and_then(|x| x.get(r));
+        l.and_then(|l| self.project.instrument(&l.instrument)).map_or(Vec::new(), |i| i.drums.clone())
+    }
+
+    /// The drum sounds Note picks from at the cursor: the voice's map while Note is the
+    /// function, else none (the preset list serves).
+    fn note_drums(&self) -> &[DrumSound] {
+        if self.func == Func::Note { self.drums(Self::row_voice(self.erow())) } else { &[] }
+    }
+
     fn voices_shown(&self) -> usize {
         match self.view() {
             View::Group(p, item) => self.project.patterns.get(p).and_then(|x| x.group(item)).map_or(0, |g| g.voices.len()),
@@ -86,8 +103,15 @@ impl App {
             _ => LOOP_SLICE.iter().map(|s| format!(" {s}")).collect(),
         };
         let f = self.func;
-        rows.push(format!("─ presets {} ", f.label()));
         let p = &self.project.presets;
+        let drums = self.note_drums();
+        if !drums.is_empty() {
+            rows.push("─ drum sounds ".into());
+            let sel = p.selected(f) % drums.len();
+            rows.extend(drums.iter().enumerate().map(|(i, d)| format!("{} {}", if i == sel { '>' } else { ' ' }, d.name)));
+            return rows;
+        }
+        rows.push(format!("─ presets {} ", f.label()));
         for (i, v) in p.list(f).iter().enumerate() {
             let mark = if i == p.selected(f) { '>' } else { ' ' };
             rows.push(format!("{mark} {}", preset_text(f, v)));
@@ -145,6 +169,9 @@ impl App {
             Key::Step(s) => self.step_key(s),
             Key::Enter if c.pane == 1 => self.slice_enter(c.row),
             Key::Enter => self.editor_enter(row, c.col),
+            Key::Add | Key::Back if c.pane == 1 && c.row >= self.preset_row0() && !self.note_drums().is_empty() => {
+                self.say("drum sounds come from the instrument's drum map");
+            }
             Key::Add if c.pane == 1 && c.row >= self.preset_row0() => {
                 let f = self.func;
                 self.overlays.push(Overlay::entry(&format!("new {} preset", f.label()), "", Then::PresetAdd(f)));
@@ -170,7 +197,8 @@ impl App {
     fn fkey(&mut self, f: Func) {
         let on_lane = matches!(self.erow(), ERow::Lane(v, li) if self.voice(v).and_then(|l| l.lanes.get(li)).is_some_and(|x| f.fits(x.kind)));
         if self.func == f && on_lane {
-            let n = self.project.presets.list(f).len();
+            let drums = self.note_drums().len();
+            let n = if drums > 0 { drums } else { self.project.presets.list(f).len() };
             self.project.presets.cycle(f, n);
             self.dirty = true;
             return;
@@ -198,6 +226,10 @@ impl App {
     fn preset_value(&self, kind: LaneKind, vi: usize) -> Option<(Val, bool)> {
         let p = &self.project.presets;
         let f = self.func;
+        let drums = self.drums(vi);
+        if kind == LaneKind::Note && !drums.is_empty() {
+            return Some((Val::of(drums[p.selected(f) % drums.len()].note as i16), false));
+        }
         let mut v = p.current(f)?;
         match kind {
             LaneKind::Note => v.b = p.axis(Axis::Octave),
@@ -267,6 +299,10 @@ impl App {
             let f = self.func;
             let i = row - self.preset_row0();
             self.project.presets.select(f, i);
+            if !self.note_drums().is_empty() {
+                self.dirty = true;
+                return;
+            }
             let text = self.project.presets.current(f).map(|v| v.text()).unwrap_or_default();
             self.overlays.push(Overlay::entry(&format!("{} preset", f.label()), &text, Then::PresetEdit(f)));
             return;
@@ -318,7 +354,7 @@ impl App {
                     return;
                 }
                 let lane = &l.lanes[li];
-                let text = lane.cell(s).map(|v| cell_entry_text(lane.kind, &v)).unwrap_or_default();
+                let text = lane.cell(s).map(|v| cell_entry_text(lane.kind, &v, self.drums(vi))).unwrap_or_default();
                 let Some((p, r)) = self.voice_ref(vi) else { return };
                 let prompt = format!("{} step {}", lane.kind.label(), s + 1);
                 self.overlays.push(Overlay::entry(&prompt, &text, Then::Cell(p, r, li, s)));
@@ -331,7 +367,7 @@ impl App {
         match (row, self.view()) {
             (ERow::Title, View::Group(p, item)) => {
                 let len = self.project.patterns.get(p).map_or(16, |x| x.length);
-                let inst = self.project.rig.first().map(|i| i.name.clone()).unwrap_or_default();
+                let inst = self.project.rig.first().cloned();
                 let Some(g) = self.project.patterns.get_mut(p).and_then(|x| x.group_mut(item)) else { return };
                 let mut name = "voice1".to_string();
                 for _ in 0..1000 {
@@ -340,7 +376,11 @@ impl App {
                     }
                     name = next_name(&name);
                 }
-                g.voices.insert(0, Group::voice(&name, &inst, len));
+                let mut voice = Group::voice(&name, "", len);
+                if let Some(i) = &inst {
+                    voice.send_to(i);
+                }
+                g.voices.insert(0, voice);
                 self.edited();
             }
             _ => {
@@ -412,7 +452,7 @@ impl App {
     pub(super) fn encoder_state(&self, s: usize) -> (u8, bool) {
         let Some((vi, li)) = self.encoder_lane() else { return (0, false) };
         let Some(lane) = self.voice(vi).and_then(|l| l.lanes.get(li)) else { return (0, false) };
-        let (lo, hi) = lane_span(lane.kind);
+        let (lo, hi) = lane_span(lane.kind, !self.drums(vi).is_empty());
         let v = lane.value(s).a as i32;
         let ring = ((v - lo) * 127 / (hi - lo).max(1)).clamp(0, 127) as u8;
         let lit = if lane.kind == LaneKind::Note { lane.gate(s) } else { lane.cell(s).is_some() };
@@ -421,8 +461,9 @@ impl App {
 
     pub(super) fn encoder_turn(&mut self, s: usize, delta: i16) -> bool {
         let Some((vi, li)) = self.encoder_lane() else { return false };
+        let drums = !self.drums(vi).is_empty();
         let Some(lane) = self.voice_mut(vi).and_then(|l| l.lanes.get_mut(li)) else { return false };
-        let (lo, hi) = lane_span(lane.kind);
+        let (lo, hi) = lane_span(lane.kind, drums);
         let mut v = lane.value(s);
         v.a = (v.a as i32 + delta as i32).clamp(lo, hi) as i16;
         lane.set(s, Some(v));
@@ -471,9 +512,10 @@ impl App {
                 ERow::Lane(vi, li) => {
                     let Some(l) = self.voice(vi) else { continue };
                     let lane = &l.lanes[li];
+                    let drums = self.drums(vi);
                     Self::line(sc, x, yy, LABEL - 1, &format!(" {}", lane.kind.label()), hi(0));
                     for s in 0..STEPS {
-                        let (text, fg) = if s >= l.length as usize { ("   ".to_string(), DIM) } else { cell_text(lane, s) };
+                        let (text, fg) = if s >= l.length as usize { ("   ".to_string(), DIM) } else { cell_text(lane, s, drums) };
                         let (fg, bg) = if hi(s + 1) { (HI_FG, HI_BG) } else { (fg, BLACK) };
                         sc.text(x + LABEL + s * CELL, yy, &text, fg, bg);
                     }
@@ -518,22 +560,25 @@ impl App {
         let ERow::Lane(vi, li) = self.erow() else { return String::new() };
         let Some(l) = self.voice(vi) else { return String::new() };
         let lane = &l.lanes[li];
+        let drums = self.drums(vi);
+        let default = cell_entry_text(lane.kind, &lane.default, drums);
         if c.pane != 0 || c.col == 0 {
-            return format!("{}: default {}", lane.kind.label(), lane.default.text());
+            return format!("{}: default {default}", lane.kind.label());
         }
         let s = c.col - 1;
         let v = match lane.cell(s) {
-            Some(v) => format!("{} {}", cell_entry_text(lane.kind, &v), if v.mode == Mode::Latch { "latch" } else { "" }),
-            None => format!("default {}", lane.default.text()),
+            Some(v) => format!("{} {}", cell_entry_text(lane.kind, &v, drums), if v.mode == Mode::Latch { "latch" } else { "" }),
+            None => format!("default {default}"),
         };
         let gate = if lane.kind == LaneKind::Note { if lane.gate(s) { " on" } else { " off" } } else { "" };
         format!("{} step {}{gate}: {v}", lane.kind.label(), s + 1)
     }
 }
 
-/// The range an encoder turns a lane's first axis through.
-fn lane_span(kind: LaneKind) -> (i32, i32) {
+/// The range an encoder turns a lane's first axis through: a drum voice's note is a MIDI note.
+fn lane_span(kind: LaneKind, drums: bool) -> (i32, i32) {
     match kind {
+        LaneKind::Note if drums => (0, 127),
         LaneKind::Note => (1, 12),
         LaneKind::Sc(_) => (-100, 100),
         k => {
@@ -544,40 +589,51 @@ fn lane_span(kind: LaneKind) -> (i32, i32) {
 }
 
 /// Three characters for a step: the value cut to fit, `-` for an off gate, `·` for empty.
-fn cell_text(lane: &Lane, s: usize) -> (String, u8) {
+fn cell_text(lane: &Lane, s: usize, drums: &[DrumSound]) -> (String, u8) {
     if lane.kind == LaneKind::Note {
         if !lane.gate(s) {
             return (" - ".into(), DIM);
         }
         let v = lane.value(s);
+        let fg = if lane.cell(s).is_some() { YELLOW | BRIGHT } else { FG };
+        if !drums.is_empty() {
+            return (fit(&cell_entry_text(lane.kind, &v, drums), CELL), fg);
+        }
         let oct = match v.b {
             0 => String::new(),
             b if b > 0 => "'".repeat(b as usize),
             b => ",".repeat((-b) as usize),
         };
         let t = format!("{}{oct}", v.a);
-        return (fit(&format!("{t:>2}"), CELL), if lane.cell(s).is_some() { YELLOW | BRIGHT } else { FG });
+        return (fit(&format!("{t:>2}"), CELL), fg);
     }
     match lane.cell(s) {
-        Some(v) => (fit(&format!("{:>2}", cell_entry_text(lane.kind, &v)), CELL), YELLOW | BRIGHT),
+        Some(v) => (fit(&format!("{:>2}", cell_entry_text(lane.kind, &v, drums)), CELL), YELLOW | BRIGHT),
         None => (" · ".into(), DIM),
     }
 }
 
-/// A cell's value as typed: "3" or "3 -1" for notes, "4 1 0" for ratchets, else the value.
-pub fn cell_entry_text(kind: LaneKind, v: &Val) -> String {
+/// A cell's value as typed: "3" or "3 -1" for notes (a drum voice: the sound's name, or the
+/// MIDI note when the map has none for it), "4 1 0" for ratchets, else the value.
+pub fn cell_entry_text(kind: LaneKind, v: &Val, drums: &[DrumSound]) -> String {
     match kind {
+        LaneKind::Note if !drums.is_empty() => drums.iter().find(|d| d.note as i16 == v.a).map_or(v.a.to_string(), |d| d.name.clone()),
         LaneKind::Note if v.b != 0 => format!("{} {}", v.a, v.b),
         LaneKind::Ratchet if v.b != 0 || v.c != 0 => format!("{} {} {}", v.a, v.b, v.c),
         _ => v.text(),
     }
 }
 
-/// Reads a typed cell value for a lane of `kind`; `def` is a system lane's range.
-pub fn parse_cell(kind: LaneKind, s: &str, def: Option<ParamDef>) -> Option<Val> {
+/// Reads a typed cell value for a lane of `kind`; `def` is a system lane's range. A drum
+/// voice's note takes a sound's name or a MIDI note.
+pub fn parse_cell(kind: LaneKind, s: &str, def: Option<ParamDef>, drums: &[DrumSound]) -> Option<Val> {
     let words: Vec<&str> = s.split_whitespace().collect();
     let num = |i: usize| words.get(i).and_then(|w| w.parse::<i16>().ok());
     match kind {
+        LaneKind::Note if !drums.is_empty() => {
+            let a = drums.iter().find(|d| d.name.eq_ignore_ascii_case(s.trim())).map(|d| d.note as i16).or_else(|| num(0))?;
+            (words.len() == 1 && (0..=127).contains(&a)).then(|| Val::of(a))
+        }
         LaneKind::Note => {
             let a = num(0)?;
             let b = if words.len() > 1 { num(1)? } else { 0 };

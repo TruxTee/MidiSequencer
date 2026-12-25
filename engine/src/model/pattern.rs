@@ -3,7 +3,8 @@
 //! follow by default.
 
 use super::{
-    Driver, DriverKind, Effect, Generator, Id, Lane, LaneKind, Matrix, Part, Scale, MAX_LANES, MAX_LOOPS, PATTERN_BUSES,
+    Driver, DriverKind, Effect, Generator, Id, Instrument, Lane, LaneKind, Matrix, Part, Scale, Val, MAX_LANES, MAX_LOOPS,
+    PATTERN_BUSES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +45,18 @@ impl Loop {
             effects: Vec::new(),
             mute: false,
             solo: false,
+        }
+    }
+
+    /// Sends the loop to `inst`. On a drum instrument a note default that plays no sound of
+    /// the map moves to its first sound, so a gate alone never sends a stray note.
+    pub fn send_to(&mut self, inst: &Instrument) {
+        self.instrument = inst.name.clone();
+        let Some(first) = inst.drums.first() else { return };
+        for lane in self.lanes.iter_mut().filter(|x| x.kind == LaneKind::Note) {
+            if !inst.drums.iter().any(|d| d.note as i16 == lane.default.a) {
+                lane.default = Val::of(first.note as i16);
+            }
         }
     }
 

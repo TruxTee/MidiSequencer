@@ -23,10 +23,13 @@ fn data(name: &str) -> std::path::PathBuf {
 
 impl T {
     fn new(name: &str) -> T {
+        T::with_rig(name, vec![Instrument::new("synth", "x", 1), Instrument::new("drums", "y", 10)])
+    }
+
+    fn with_rig(name: &str, rig: Vec<Instrument>) -> T {
         let root = data(name);
         let store = Store::new(&root);
         let (library, _) = Library::load(&root);
-        let rig = vec![Instrument::new("synth", "x", 1), Instrument::new("drums", "y", 10)];
         T { app: App::new(store, library, Sequencer::new(DEFAULT_TEMPO), rig), now: 0, events: Vec::new() }
     }
 
@@ -276,4 +279,33 @@ fn f_key_labels_sit_at_fixed_slots() {
 /// From the project screen: song1, chain1, a new pattern.
 fn to_new_pattern_from_project(t: &mut T) {
     t.keys(&[keys::ENTER, keys::ENTER, keys::CIRCUMFLEX, keys::UP, keys::UP, keys::ENTER]);
+}
+
+#[test]
+fn f2_on_a_drum_loop_picks_sounds_from_the_drum_map() {
+    let mut drums = Instrument::new("drums", "y", 10);
+    drums.drums = vec![DrumSound { name: "kick".into(), note: 36 }, DrumSound { name: "snare".into(), note: 38 }];
+    let mut t = T::with_rig("drummap", vec![drums, Instrument::new("synth", "x", 1)]);
+    let p = to_new_pattern(&mut t);
+    t.keys(&[keys::CIRCUMFLEX, keys::ENTER]);
+    let at = LoopRef { item: 0, voice: None };
+    let note = |t: &T| t.app.project.patterns.get(p).unwrap().get(at).unwrap().lanes[0].clone();
+    assert_eq!(note(&t).default, Val::of(36), "a new drum loop plays the map's first sound");
+    // F1 gates step 1 on the default; F2 twice selects snare, written to step 5.
+    t.press(keys::F1);
+    t.press(keys::DIGIT_1);
+    t.press(keys::F1 + 1);
+    t.press(keys::F1 + 1);
+    assert!(t.shows("> snare"), "the drawer lists the map");
+    t.press(keys::DIGIT_1 + 4);
+    assert_eq!(note(&t).cell(4), Some(Val::of(38)));
+    assert!(t.shows(" kic - "), "steps show the sound's name");
+    assert!(t.shows("sna"));
+    t.press(keys::SPACE);
+    t.run_until(16 * 125_000_000 - 1);
+    let ons: Vec<(u64, u8)> = t.events.iter().filter_map(|(at, e)| match *e {
+        Event::NoteOn { note, .. } => Some((*at, note)),
+        _ => None,
+    }).collect();
+    assert_eq!(ons, vec![(0, 36), (500_000_000, 38)]);
 }

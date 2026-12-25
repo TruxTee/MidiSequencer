@@ -224,7 +224,7 @@ impl App {
                 let Some(pat) = pr.patterns.get(p) else { return Vec::new() };
                 let Some(l) = pat.get(r) else { return Vec::new() };
                 let group = r.voice.and_then(|_| pat.group(r.item)).map_or("-".to_string(), |g| g.name.clone());
-                let note = l.lanes.iter().find(|x| x.kind == LaneKind::Note).map_or("-".into(), |x| super::editor::cell_entry_text(x.kind, &x.default));
+                let note = l.lanes.iter().find(|x| x.kind == LaneKind::Note).map_or("-".into(), |x| super::editor::cell_entry_text(x.kind, &x.default, &self.voice_drums(p, r)));
                 vec![
                     f("name", l.name.clone(), Edit::Text),
                     f("destination", l.instrument.clone(), Edit::Choice(pr.rig.iter().map(|i| i.name.clone()).collect())),
@@ -244,7 +244,7 @@ impl App {
                 let Some(lane) = pr.patterns.get(p).and_then(|x| x.get(r)).and_then(|l| l.lanes.get(li)) else { return Vec::new() };
                 let drivers = lane.drivers.as_ref().map_or("loop's".to_string(), |d| format!("{} own", d.len()));
                 vec![
-                    f("default", super::editor::cell_entry_text(lane.kind, &lane.default), Edit::Text),
+                    f("default", super::editor::cell_entry_text(lane.kind, &lane.default, &self.voice_drums(p, r)), Edit::Text),
                     f("drivers", drivers, Edit::Act),
                     f("follow loop drivers", "", Edit::Act),
                 ]
@@ -521,18 +521,22 @@ impl App {
 
     #[allow(clippy::too_many_arguments)]
     fn set_loop(&mut self, p: Id, r: LoopRef, label: &str, text: &str, n: i32, follow: bool, pick: usize) -> bool {
-        let rig: Vec<String> = self.project.rig.iter().map(|i| i.name.clone()).collect();
+        let inst = self.project.rig.get(pick).cloned();
+        let drums = self.voice_drums(p, r);
         let Some(l) = self.project.patterns.get_mut(p).and_then(|x| x.get_mut(r)) else { return false };
         match label {
             "name" => l.name = clip_name(text),
-            "destination" => l.instrument = rig.get(pick).cloned().unwrap_or_default(),
+            "destination" => match &inst {
+                Some(i) => l.send_to(i),
+                None => l.instrument.clear(),
+            },
             "length" => l.length = n as u8,
             "swing" => l.swing = (!follow).then_some(n as u8),
             "choke" => l.choke = (!follow).then_some(n as u8),
             "note" => {
                 let Some(lane) = l.lanes.iter_mut().find(|x| x.kind == LaneKind::Note) else { return false };
-                let Some(v) = parse_cell(LaneKind::Note, text, None) else {
-                    self.say("note: degree, or degree and octave");
+                let Some(v) = parse_cell(LaneKind::Note, text, None, &drums) else {
+                    self.say("note: degree and octave, or a drum sound");
                     return false;
                 };
                 lane.default = v;
@@ -548,7 +552,7 @@ impl App {
             LaneKind::Sc(sc) => self.sc_def_at(p, r, sc),
             _ => None,
         };
-        let Some(v) = parse_cell(kind, text, def) else {
+        let Some(v) = parse_cell(kind, text, def, &self.voice_drums(p, r)) else {
             self.say("default: value not readable or out of range");
             return false;
         };
