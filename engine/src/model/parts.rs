@@ -139,7 +139,7 @@ pub enum DriverKind {
     Euclid,
     /// Fires every n steps, or n times per step.
     Divider,
-    /// Plays steps in a seeded shuffle, with repeats and bursts.
+    /// Plays steps in a seeded shuffle, with repeats, reverses and bursts.
     Remix,
     /// One of the song's drivers sd1..sd8.
     Song,
@@ -243,7 +243,15 @@ impl Driver {
                 let seed = self.get(2) as u32;
                 let h = super::hash32(seed.wrapping_mul(7919) ^ super::hash32(s as u32));
                 let jump = (h % 100) < self.get(0) as u32;
-                let pos = if jump { (super::hash32(h) % len as u32) as usize } else { (s % len as u64) as usize };
+                let here = (s % len as u64) as usize;
+                // A jump shuffles, repeats the step before, or mirrors: a run of mirrored
+                // steps plays backwards. Steps without a jump play where they would.
+                let pos = match (jump, super::hash32(h ^ 0xa5) % 3) {
+                    (false, _) => here,
+                    (true, 0) => (super::hash32(h) % len as u32) as usize,
+                    (true, 1) => (here + len - 1) % len,
+                    (true, _) => len - 1 - here,
+                };
                 let burst = self.get(1).clamp(1, 8) as u8;
                 let hits = if jump && burst > 1 { 1 + (super::hash32(h ^ 0x55) % burst as u32) as u8 } else { 1 };
                 Some(Fire { pos, hits })

@@ -7,6 +7,10 @@ use super::overlay::{Input, Overlay, PartList, Place, Stored, Then};
 use super::{App, View};
 use crate::library::Shelf;
 use crate::model::*;
+use crate::sequencer::Event;
+
+/// The CC lane settings row that sends the controller once, for MIDI learn.
+pub const SEND_FOR_LEARN: &str = "send for learn";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
@@ -223,7 +227,7 @@ impl App {
             Form::Loop(p, r) => {
                 let Some(pat) = pr.patterns.get(p) else { return Vec::new() };
                 let Some(l) = pat.get(r) else { return Vec::new() };
-                let group = r.voice.and_then(|_| pat.group(r.item)).map_or("-".to_string(), |g| g.name.clone());
+                let group = r.voice.and_then(|_| pat.group(r.item)).map_or("none".to_string(), |g| g.name.clone());
                 let note = l.lanes.iter().find(|x| x.kind == LaneKind::Note).map_or("-".into(), |x| super::editor::cell_entry_text(x.kind, &x.default, &self.voice_drums(p, r)));
                 vec![
                     f("name", l.name.clone(), Edit::Text),
@@ -231,7 +235,10 @@ impl App {
                     f("length", l.length.to_string(), Edit::Num(1, STEPS as i32)),
                     f("swing", opt(l.swing, "pattern"), Edit::Follow(SWING_MIN as i32, SWING_MAX as i32)),
                     f("choke", opt(l.choke, "none"), Edit::Follow(1, 8)),
-                    f("group", group, Edit::None),
+                    f("group", group, Edit::Choice(std::iter::once("none".to_string()).chain(pat.items.iter().filter_map(|it| match it {
+                        Item::Group(g) => Some(g.name.clone()),
+                        Item::Loop(_) => None,
+                    })).collect())),
                     f("note", note, Edit::Text),
                     store(),
                 ]
@@ -243,11 +250,15 @@ impl App {
             Form::Lane(p, r, li) => {
                 let Some(lane) = pr.patterns.get(p).and_then(|x| x.get(r)).and_then(|l| l.lanes.get(li)) else { return Vec::new() };
                 let drivers = lane.drivers.as_ref().map_or("loop's".to_string(), |d| format!("{} own", d.len()));
-                vec![
+                let mut v = vec![
                     f("default", super::editor::cell_entry_text(lane.kind, &lane.default, &self.voice_drums(p, r)), Edit::Text),
                     f("drivers", drivers, Edit::Act),
                     f("follow loop drivers", "", Edit::Act),
-                ]
+                ];
+                if matches!(lane.kind, LaneKind::Cc(_)) {
+                    v.push(f(SEND_FOR_LEARN, "", Edit::Act));
+                }
+                v
             }
             Form::Instrument(i) => {
                 let Some(x) = pr.rig.get(i) else { return Vec::new() };
@@ -293,6 +304,22 @@ impl App {
             PartList::Effects(p, r) => self.project.patterns.get(p).and_then(|x| x.get(r)).and_then(|l| l.effects.get(k)).map_or(Vec::new(), Self::part_fields),
             _ => self.driver_list(list).and_then(|d| d.get(k)).map_or(Vec::new(), Self::part_fields),
         }
+    }
+
+    /// CC lane settings "send for learn": the lane's controller goes out once with its default
+    /// value on the loop's instrument, for MIDI learn on the receiving side.
+    pub(super) fn send_for_learn(&mut self, p: Id, r: LoopRef, li: usize, now: u64, out: &mut impl FnMut(u64, Event)) {
+        let Some(l) = self.project.patterns.get(p).and_then(|x| x.get(r)) else { return };
+        let Some(lane) = l.lanes.get(li) else { return };
+        let LaneKind::Cc(cc) = lane.kind else { return };
+        let Some(inst) = self.project.instrument_index(&l.instrument) else {
+            self.say("no instrument: set the loop's destination");
+            return;
+        };
+        let value = lane.default.a.clamp(0, 127) as u8;
+        out(now, Event::Cc { inst: inst as u8, cc, value });
+        let x = &self.project.rig[inst];
+        self.say(format!("sent CC {cc} = {value} to {} ch {}", x.name, x.channel));
     }
 
     /// Return on a field: an entry or choice overlay, or the field's action.
@@ -391,6 +418,15 @@ impl App {
             return;
         }
         let n = num.unwrap_or(0);
+        if let (Form::Loop(p, r), "group") = (form, field.label) {
+            self.move_loop(p, r, pick);
+            return;
+        }
+        let in_loop = match form {
+            Form::Loop(p, r) | Form::Lane(p, r, _) | Form::Link(p, r, _) | Form::Part(PartList::Gens(p, r), _) => Some((p, r)),
+            _ => None,
+        };
+        let before = in_loop.and_then(|(p, r)| self.project.patterns.get(p)?.get(r).cloned());
         let ok = match form {
             Form::Song(id) => self.set_song(id, field.label, &text, n, pick),
             Form::Chain(id) => self.set_chain(id, field.label, &text, n),
@@ -410,6 +446,11 @@ impl App {
             Form::Link(p, r, li) => self.set_link(p, r, li, i, n, pick),
             Form::Project => false,
         };
+        if let (true, Some((p, r)), Some(b)) = (ok, in_loop, before)
+            && self.refuse_feedback(p, r, b)
+        {
+            return;
+        }
         if ok {
             self.edited();
         }
@@ -546,6 +587,26 @@ impl App {
         true
     }
 
+    /// Loop properties "group": `pick` 0 is none, then the pattern's groups in order. The
+    /// editor follows the loop to its new place.
+    fn move_loop(&mut self, p: Id, r: LoopRef, pick: usize) {
+        let Some(pat) = self.project.patterns.get_mut(p) else { return };
+        let groups: Vec<usize> = (0..pat.items.len()).filter(|i| pat.group(*i).is_some()).collect();
+        let to = pick.checked_sub(1).and_then(|k| groups.get(k).copied());
+        let Some(new) = pat.move_to_group(r, to) else { return };
+        if new == r {
+            return;
+        }
+        if let Some(i) = self.levels.iter().rposition(|x| x.view == View::Loop(p, r)) {
+            self.levels.truncate(i);
+            self.push(View::Loop(p, new));
+        }
+        self.overlays.clear();
+        self.overlays.push(Overlay::Props { form: Form::Loop(p, new), row: 0 });
+        self.say(if to.is_some() { "moved into the group" } else { "moved out of the group" });
+        self.edited();
+    }
+
     fn set_lane_default(&mut self, p: Id, r: LoopRef, li: usize, text: &str) -> bool {
         let Some(kind) = self.project.patterns.get(p).and_then(|x| x.get(r)).and_then(|l| l.lanes.get(li)).map(|x| x.kind) else { return false };
         let def = match kind {
@@ -623,8 +684,6 @@ impl App {
 
     fn set_link(&mut self, p: Id, r: LoopRef, li: usize, i: usize, n: i32, pick: usize) -> bool {
         let Some(lane) = self.project.patterns.get_mut(p).and_then(|x| x.get_mut(r)).and_then(|l| l.lanes.get_mut(li)) else { return false };
-        let old_send = lane.send;
-        let old_takes = lane.takes.clone();
         match i {
             0 => lane.send = bus_of(pick, lane.send.map_or(100, |l| l.gain)),
             1 => {
@@ -640,14 +699,6 @@ impl App {
                 t.gain = n as i16;
             }
             _ => return false,
-        }
-        if self.matrix_feedback(p) {
-            if let Some(lane) = self.project.patterns.get_mut(p).and_then(|x| x.get_mut(r)).and_then(|l| l.lanes.get_mut(li)) {
-                lane.send = old_send;
-                lane.takes = old_takes;
-            }
-            self.say("refused: that connection feeds a matrix back into itself");
-            return false;
         }
         true
     }

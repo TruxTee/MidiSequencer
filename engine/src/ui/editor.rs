@@ -268,6 +268,8 @@ impl App {
         let kind = l.lanes[li].kind;
         let clearing = self.clearing;
         let value = if clearing || f == Func::On { None } else { self.preset_value(kind, vi) };
+        let before = l.clone();
+        let Some((p, r)) = self.voice_ref(vi) else { return };
         let Some(l) = self.voice_mut(vi) else { return };
         if s >= l.length as usize {
             return;
@@ -290,7 +292,9 @@ impl App {
                 lane.set_gate(s, true);
             }
         }
-        self.edited();
+        if !self.refuse_feedback(p, r, before) {
+            self.edited();
+        }
     }
 
     fn slice_enter(&mut self, row: usize) {
@@ -462,12 +466,13 @@ impl App {
     pub(super) fn encoder_turn(&mut self, s: usize, delta: i16) -> bool {
         let Some((vi, li)) = self.encoder_lane() else { return false };
         let drums = !self.drums(vi).is_empty();
+        let (Some(before), Some((p, r))) = (self.voice(vi).cloned(), self.voice_ref(vi)) else { return false };
         let Some(lane) = self.voice_mut(vi).and_then(|l| l.lanes.get_mut(li)) else { return false };
         let (lo, hi) = lane_span(lane.kind, drums);
         let mut v = lane.value(s);
         v.a = (v.a as i32 + delta as i32).clamp(lo, hi) as i16;
         lane.set(s, Some(v));
-        true
+        !self.refuse_feedback(p, r, before)
     }
 
     pub(super) fn encoder_push(&mut self, s: usize) -> bool {

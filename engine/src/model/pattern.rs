@@ -3,8 +3,8 @@
 //! follow by default.
 
 use super::{
-    Driver, DriverKind, Effect, Generator, Id, Instrument, Lane, LaneKind, Matrix, Part, Scale, Val, MAX_LANES, MAX_LOOPS,
-    PATTERN_BUSES,
+    Driver, DriverKind, Effect, Form, Generator, Id, Instrument, Lane, LaneKind, Matrix, Part, Scale, ScRef, Val, MAX_LANES,
+    MAX_LOOPS, PATTERN_BUSES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,17 @@ impl Loop {
             mute: false,
             solo: false,
         }
+    }
+
+    /// Whether a system lane of this loop may set crossing `i` to `o` of the pattern matrix
+    /// (`song` false) or the song matrix away from zero: an absolute or difference value
+    /// other than 0, or a generator or take moving the lane. A multiplier keeps zero at zero.
+    pub fn opens(&self, song: bool, i: usize, o: usize) -> bool {
+        let want = if song { ScRef::SongCross(i as u8, o as u8) } else { ScRef::PatternCross(i as u8, o as u8) };
+        self.lanes.iter().filter(|x| x.kind == LaneKind::Sc(want)).any(|x| {
+            let moves = |v: &Val| v.form != Form::Mult && v.a != 0;
+            moves(&x.default) || x.cells.iter().flatten().any(moves) || !x.takes.is_empty() || self.generators.iter().any(|g| g.lane == x.uid)
+        })
     }
 
     /// Sends the loop to `inst`. On a drum instrument a note default that plays no sound of
@@ -215,6 +226,52 @@ impl Pattern {
             (Item::Loop(l), None) => Some(l),
             (Item::Group(g), Some(v)) => g.voices.get_mut(v),
             _ => None,
+        }
+    }
+
+    /// Moves loop `r` into the group at item `to` (its last voice), or out of its group
+    /// (`to` None: the item after that group). Choke numbers belong to a group, so a move
+    /// clears it; a loop leaving a group gets a step driver of its own if it had none.
+    /// Returns where the loop is now.
+    pub fn move_to_group(&mut self, r: LoopRef, to: Option<usize>) -> Option<LoopRef> {
+        if let Some(gi) = to
+            && self.group(gi).is_none()
+        {
+            return None;
+        }
+        let stays = match to {
+            Some(gi) => r.voice.is_some() && gi == r.item,
+            None => r.voice.is_none(),
+        };
+        if stays {
+            return Some(r);
+        }
+        let mut l = match r.voice {
+            Some(v) => {
+                let g = self.group_mut(r.item)?;
+                (v < g.voices.len()).then(|| g.voices.remove(v))?
+            }
+            None => match self.items.remove(r.item) {
+                Item::Loop(l) => l,
+                other => {
+                    self.items.insert(r.item, other);
+                    return None;
+                }
+            },
+        };
+        l.choke = None;
+        match to {
+            Some(gi) => {
+                let gi = if r.voice.is_none() && r.item < gi { gi - 1 } else { gi };
+                let g = self.group_mut(gi)?;
+                g.voices.push(l);
+                Some(LoopRef { item: gi, voice: Some(g.voices.len() - 1) })
+            }
+            None => {
+                l.drivers.get_or_insert_with(|| vec![Part::new(DriverKind::Step)]);
+                self.items.insert(r.item + 1, Item::Loop(l));
+                Some(LoopRef { item: r.item + 1, voice: None })
+            }
         }
     }
 

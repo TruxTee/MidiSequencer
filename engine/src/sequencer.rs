@@ -994,7 +994,8 @@ impl Sequencer {
                 note: note.clamp(0, 127) as u8,
                 velocity: n.velocity.clamp(1, 127) as u8,
                 off_ns: n.at + n.len_ns.max(1),
-                mono: !inst.poly,
+                // One bend per channel: a tuned instrument plays mono.
+                mono: !inst.poly || (inst.bend_tune && !n.drum),
             };
             self.push(n.at, act);
         }

@@ -147,8 +147,10 @@ impl App {
         match o {
             Overlay::Props { form, row } => {
                 let n = self.fields(form).len();
-                match key {
-                    Key::Enter => self.field_enter(form, row),
+                let learn = self.fields(form).get(row).is_some_and(|f| f.label == super::fields::SEND_FOR_LEARN);
+                match (key, form) {
+                    (Key::Enter, Form::Lane(p, r, li)) if learn => self.send_for_learn(p, r, li, now, out),
+                    (Key::Enter, _) => self.field_enter(form, row),
                     _ => {
                         if let Some(Overlay::Props { row, .. }) = self.top() {
                             step(row, key, n);
@@ -330,12 +332,16 @@ impl App {
             self.say("value not readable or out of range");
             return;
         }
-        let Some(lane) = self.project.patterns.get_mut(p).and_then(|x| x.get_mut(r)).and_then(|l| l.lanes.get_mut(li)) else { return };
+        let Some(l) = self.project.patterns.get_mut(p).and_then(|x| x.get_mut(r)) else { return };
+        let before = l.clone();
+        let Some(lane) = l.lanes.get_mut(li) else { return };
         lane.set(s, v);
         if kind == LaneKind::Note {
             lane.set_gate(s, v.is_some());
         }
-        self.edited();
+        if !self.refuse_feedback(p, r, before) {
+            self.edited();
+        }
     }
 
     fn set_preset(&mut self, f: Func, text: &str, add: bool) {
@@ -532,16 +538,16 @@ impl App {
                 }
             }
             Key::Enter => {
-                let t = self.library.entries[i].template.clone();
+                let e = self.library.entries[i].clone();
                 self.overlays.clear();
-                self.use_template(t, place);
+                self.use_template(e.template, &e.name, place);
             }
             _ => {}
         }
     }
 
     /// A library pick: copied into the project and placed like a book pick.
-    fn use_template(&mut self, t: Template, place: Place) {
+    fn use_template(&mut self, t: Template, name: &str, place: Place) {
         match (t, place) {
             (Template::Rig(rig), Place::Rig) => {
                 self.project.rig = rig;
@@ -556,8 +562,7 @@ impl App {
             (Template::Group(g), Place::Item(id, row)) => self.insert_item(id, row, Item::Group(g)),
             (t, place) => {
                 let want = Self::place_kind(place);
-                let page = 0;
-                if let Some((kind, id)) = import(&mut self.project, t, page)
+                if let Some((kind, id)) = import(&mut self.project, t, name)
                     && Some(kind) == want
                 {
                     self.place(place, id);
@@ -814,11 +819,23 @@ impl App {
         self.edited();
     }
 
+    /// Puts loop `r` back to `before` when an edit of it made a matrix feed back into itself.
+    pub(super) fn refuse_feedback(&mut self, p: Id, r: LoopRef, before: Loop) -> bool {
+        if !self.matrix_feedback(p) {
+            return false;
+        }
+        if let Some(l) = self.project.patterns.get_mut(p).and_then(|x| x.get_mut(r)) {
+            *l = before;
+        }
+        self.say("refused: that feeds a matrix back into itself");
+        true
+    }
+
     /// Whether the pattern's matrix and its lanes' sends and takes form a loop.
     pub(super) fn matrix_feedback(&self, pattern: Id) -> bool {
         let Some(p) = self.project.patterns.get(pattern) else { return false };
-        let lanes: Vec<&Lane> = p.voices().flat_map(|(_, l, _)| l.lanes.iter()).collect();
-        if has_cycle(&p.matrix, &lanes, false) {
+        let loops: Vec<&Loop> = p.voices().map(|(_, l, _)| l).collect();
+        if has_cycle(&p.matrix, &loops, false) {
             return true;
         }
         // The song matrices this pattern's lanes reach.
@@ -828,15 +845,15 @@ impl App {
     /// Whether a song's matrix and the lanes of the patterns in its chains form a loop.
     fn song_feedback(&self, song: Id) -> bool {
         let Some(s) = self.project.songs.get(song) else { return false };
-        let mut lanes: Vec<&Lane> = Vec::new();
+        let mut loops: Vec<&Loop> = Vec::new();
         for c in s.chains.iter().filter_map(|c| self.project.chains.get(*c)) {
             for b in &c.blocks {
                 if let Some(p) = self.project.patterns.get(b.pattern) {
-                    lanes.extend(p.voices().flat_map(|(_, l, _)| l.lanes.iter()));
+                    loops.extend(p.voices().map(|(_, l, _)| l));
                 }
             }
         }
-        has_cycle(&s.matrix, &lanes, true)
+        has_cycle(&s.matrix, &loops, true)
     }
 
     fn song_drivers_key(&mut self, song: Id, row: usize, key: Key) {
@@ -984,15 +1001,17 @@ impl App {
 }
 
 /// Bus graph of one matrix: input i reaches input j when a crossing feeds output o and a lane
-/// takes output o while sending to input j. A cycle is a feedback loop.
-fn has_cycle(m: &Matrix, lanes: &[&Lane], song: bool) -> bool {
+/// takes output o while sending to input j. A crossing counts when it is set or a system lane
+/// may set it. A cycle is a feedback loop.
+fn has_cycle(m: &Matrix, loops: &[&Loop], song: bool) -> bool {
     let n = m.n;
+    let open = |i: usize, o: usize| m.get(i, o) != 0 || loops.iter().any(|l| l.opens(song, i, o));
     let mut edge = vec![false; n * n];
-    for lane in lanes {
+    for lane in loops.iter().flat_map(|l| l.lanes.iter()) {
         let Some(send) = lane.send.filter(|s| s.song == song) else { continue };
         for take in lane.takes.iter().filter(|t| t.song == song) {
             for i in 0..n {
-                if m.get(i, take.bus as usize) != 0 && (send.bus as usize) < n {
+                if open(i, take.bus as usize) && (send.bus as usize) < n {
                     edge[i * n + send.bus as usize] = true;
                 }
             }

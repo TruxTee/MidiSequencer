@@ -309,3 +309,100 @@ fn f2_on_a_drum_loop_picks_sounds_from_the_drum_map() {
     }).collect();
     assert_eq!(ons, vec![(0, 36), (500_000_000, 38)]);
 }
+
+#[test]
+fn a_system_lane_cannot_open_a_crossing_that_feeds_back() {
+    let mut t = T::new("feedback");
+    let p = to_new_pattern(&mut t);
+    t.keys(&[keys::CIRCUMFLEX, keys::ENTER]);
+    let at = LoopRef { item: 0, voice: None };
+    let lane = |t: &mut T, li: usize| t.app.project.patterns.get_mut(p).unwrap().get_mut(at).unwrap().lanes[li].clone();
+    {
+        let l = t.app.project.patterns.get_mut(p).unwrap().get_mut(at).unwrap();
+        l.lanes.push(Lane::new(9, LaneKind::Sc(ScRef::PatternCross(0, 0))));
+        // Velocity sends into p-in 1 and takes p-out 1 back: crossing 1>1 would close the loop.
+        l.lanes[1].send = Some(Link { song: false, bus: 0, gain: 100 });
+    }
+    // Without the take the crossing is free to set.
+    t.press(keys::F1 + 6);
+    t.press(keys::DIGIT_1);
+    assert!(lane(&mut t, 3).cell(0).is_some(), "an open crossing without a loop is written");
+    t.press(keys::DIGIT_1); // the same value again clears it
+    assert!(lane(&mut t, 3).cell(0).is_none());
+    t.app.project.patterns.get_mut(p).unwrap().get_mut(at).unwrap().lanes[1].takes = vec![Link { song: false, bus: 0, gain: 100 }];
+    t.press(keys::DIGIT_1);
+    assert!(lane(&mut t, 3).cell(0).is_none(), "the write is undone");
+    assert!(t.shows("refused: that feeds a matrix back"));
+}
+
+#[test]
+fn a_playhead_below_the_song_list_shows_as_an_arrow() {
+    let mut t = T::new("arrow");
+    t.press(keys::CIRCUMFLEX);
+    t.typ("a");
+    t.press(keys::ENTER);
+    let pr = &mut t.app.project;
+    let song = pr.songs.items[0].id;
+    let pat = pr.patterns.add(Pattern::new("p", Scale::C_MAJOR, 1));
+    let chains: Vec<Id> = (0..40).map(|i| {
+        let c = pr.chains.add(Chain::new(&format!("c{i}")));
+        pr.place(c, pat, 0, 0);
+        c
+    }).collect();
+    pr.songs.get_mut(song).unwrap().chains = chains;
+    t.press(keys::ENTER);
+    assert_eq!(t.app.view(), View::Song(song));
+    t.press(keys::SPACE);
+    assert!(!t.shows("↓"), "the playhead starts on screen");
+    t.run_until(35 * 125_000_000);
+    assert!(t.shows("↓"), "chain 36 plays below the visible rows");
+}
+
+#[test]
+fn loop_properties_move_a_loop_into_a_group_and_out_again() {
+    let mut t = T::new("group");
+    let p = to_new_pattern(&mut t);
+    t.keys(&[keys::CIRCUMFLEX, keys::ENTER]); // loop1, its editor open
+    {
+        let pat = t.app.project.patterns.get_mut(p).unwrap();
+        let mut g = Group::new("kit");
+        g.voices.push(Group::voice("hat", "drums", 16));
+        pat.items.push(Item::Group(g));
+        pat.get_mut(LoopRef { item: 0, voice: None }).unwrap().choke = Some(3);
+    }
+    // name, destination, length, swing, choke, group
+    t.press(keys::F12);
+    t.keys(&[keys::DOWN, keys::DOWN, keys::DOWN, keys::DOWN, keys::DOWN, keys::ENTER, keys::DOWN, keys::ENTER]);
+    let into = LoopRef { item: 0, voice: Some(1) };
+    let pat = t.app.project.patterns.get(p).unwrap();
+    assert_eq!(pat.items.len(), 1, "loop1 left the top level");
+    let l = pat.get(into).unwrap();
+    assert_eq!((l.name.as_str(), l.choke), ("loop1", None), "a move clears the choke number");
+    assert_eq!(t.app.view(), View::Loop(p, into), "the editor follows the loop");
+    assert!(t.shows("moved into the group"));
+    t.keys(&[keys::DOWN, keys::DOWN, keys::DOWN, keys::DOWN, keys::DOWN, keys::ENTER, keys::ENTER]);
+    let out = LoopRef { item: 1, voice: None };
+    let pat = t.app.project.patterns.get(p).unwrap();
+    assert_eq!(pat.group(0).unwrap().voices.len(), 1);
+    assert_eq!(pat.get(out).unwrap().name, "loop1");
+    assert_eq!(t.app.view(), View::Loop(p, out));
+}
+
+#[test]
+fn a_cc_lane_sends_its_controller_once_for_midi_learn() {
+    let mut t = T::new("learn");
+    let p = to_new_pattern(&mut t);
+    t.keys(&[keys::CIRCUMFLEX, keys::ENTER]);
+    {
+        let l = t.app.project.patterns.get_mut(p).unwrap().get_mut(LoopRef { item: 0, voice: None }).unwrap();
+        let li = l.add_lane(3, LaneKind::Cc(74)).unwrap();
+        l.lanes[li].default = Val::of(64);
+    }
+    // The cc lane's label (row 4), its settings: default, drivers, follow, send for learn.
+    t.keys(&[keys::LEFT, keys::DOWN, keys::DOWN, keys::DOWN, keys::ENTER]);
+    assert!(t.shows("send for learn"));
+    t.events.clear();
+    t.keys(&[keys::DOWN, keys::DOWN, keys::DOWN, keys::ENTER]);
+    assert_eq!(t.events, vec![(0, Event::Cc { inst: 0, cc: 74, value: 64 })]);
+    assert!(t.shows("sent CC 74 = 64 to synth ch 1"));
+}

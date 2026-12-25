@@ -92,6 +92,14 @@ impl App {
         let c = self.cur();
         let top = scroll(c.row, c.top, BODY);
         let playing = self.seq.timeline();
+        // The playhead: the entry the sequencer is in.
+        let here = |id: Id| {
+            self.seq.is_running()
+                && match kind {
+                    Kind::Song => playing.songs.len() > 1 && playing.song_at(self.seq.current_step()) == Some(id),
+                    _ => playing.chain_at(self.seq.current_step()).is_some_and(|s| s.id == id),
+                }
+        };
         for row in top..(list.len() + 1).min(top + BODY) {
             let hi = c.pane == 0 && c.row == row && self.overlays.is_empty();
             if row == 0 {
@@ -105,14 +113,15 @@ impl App {
             if dim {
                 sc.paint(x, y + row - top, 1, DIM, if hi { HI_BG } else { BLACK });
             }
-            // The playhead: the entry the sequencer is in.
-            let here = match kind {
-                Kind::Song => playing.songs.len() > 1 && playing.song_at(self.seq.current_step()) == Some(id),
-                _ => playing.chain_at(self.seq.current_step()).is_some_and(|s| s.id == id),
-            };
-            if here && self.seq.is_running() && !hi {
+            if here(id) && !hi {
                 sc.paint(x + 2, y + row - top, 3, BLACK, PLAY_BG);
             }
+        }
+        // A playhead off screen shows as an arrow at the edge it lies beyond.
+        match list.iter().position(|id| here(*id)).map(|i| i + 1) {
+            Some(r) if r < top => sc.text(x + 1, y, "↑", GREEN | BRIGHT, BLACK),
+            Some(r) if r >= top + BODY => sc.text(x + 1, y + BODY - 1, "↓", GREEN | BRIGHT, BLACK),
+            _ => {}
         }
     }
 

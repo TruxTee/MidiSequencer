@@ -1,6 +1,6 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 2.77
+**Version:** 2.79
 **Stage:** Build, opened 2026-12-25 (owner: "full build. discussion finished, start building"): Milestone 8, the big rewrite with the full architecture (section 6f); scope approved 2026-12-25, built and deployed 2026-12-25, owner checks pending. Earlier: discussion 2026-12-13 to 2026-12-25 (interface rework, coding rules). Earlier: build 2026-12-13 (Milestone 7: chain timelines, song grid, import folders; built and deployed 2026-12-13, owner checks pending). Earlier: build 2026-12-13 (Milestone 6: hidden IDs, Euclidean editing, adding by browsing; built and deployed 2026-12-13, owner checks pending). Earlier: discussion 2026-12-13, build 2026-12-11 (Milestone 5: inbox items of 2026-12-11 and chain swing, cue marker, key map cleanup, free grid cursor; built and deployed 2026-12-11, owner checks pending). Earlier: discussion 2026-12-11, build 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules, then Notes, loop markers, feedback fix), discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
@@ -1438,15 +1438,40 @@ Follow-ups, 2026-12-25 (owner requests after the first check):
   as its note default unless the default already plays a sound of the map. Known gap:
   changing back to a melodic instrument keeps the drum note as the default degree.
 
-Not built yet (state 2026-12-25): the demo project; undo (never designed); the script
-interpreter (later, as planned); controller buttons other than the encoders, start/stop,
-footswitch 1 and tempo; feedback refusal for system lanes writing matrix crossings (bounded
-passes instead); system controllers ramp only through generators; CC-to-system range
-conversion only through matrix sends and takes; one take per lane in matrix links; library
-imports always on page 0 without folder labels; loop property "group" is read-only; remix
-driver without reverse and "resume where it would be"; the off-screen playhead arrow only on
-the chain screen; Tab does nothing on the project, song and pattern screens; tune by pitch
-bend is not limited to mono instruments.
+Rest of the agreed scope, built 2026-12-25 (owner: "build whats left"). Choices for review:
+- Feedback refusal on write: a crossing counts as connected when it is set, or when a system
+  lane may open it (an absolute or difference value other than 0, or a generator or take on
+  that lane; a multiplier keeps 0 at 0). Any loop edit that closes a loop is undone with
+  "refused: that feeds a matrix back into itself". Playback keeps its bounded passes.
+- Remix: a jump either shuffles, repeats the step before, or mirrors the step (a run of
+  mirrored steps plays backwards). Resuming where it would be was already true: the driver
+  keeps no state, so steps without a jump play in place.
+- Tune by pitch bend plays mono, on poly instruments too (one bend per channel); drums stay
+  as they are.
+- Import folders: song and chain templates now record each element's page. An import puts
+  its elements under a folder of its own ("demo/drums", then "demo 2/drums"); pages missing
+  a name become "main". A single pattern template has no children and goes on the main page.
+- The off-screen playhead arrow shows on the project and song lists too.
+- Loop properties "group" is a choice: none, then the pattern's groups. Into a group: the
+  loop becomes its last voice and keeps its own drivers. Out of a group: it becomes the item
+  after the group and gets a step driver if it had none. A move clears the choke number; the
+  editor follows the loop.
+- Demo project: `cargo run --example demo_project -- DATA_DIR` writes projects/demo.json
+  (A minor, 122 BPM; drums with the Sub Analog Drums map, mono bass, poly lead on Laptop;
+  patterns intro, groove, lead, break; chain "demo" with loop in after the intro). Installed
+  on the Pi. From the chain screen it loops; from the song screen the chain's markers are
+  ignored (markers by level), so it plays once.
+- Dropped from the not-built list after rereading the design: Tab on project, song and
+  pattern screens (no role agreed); several takes per lane (not required); SC ramps and
+  CC-SC conversion (both go through generators and the matrix, as designed).
+
+- Send for learn (owner, 2026-12-25): CC lane settings have a row "send for learn". Return
+  sends the lane's controller once, with the lane's default value, to the loop's instrument
+  and channel, playing or not; the info line confirms ("sent CC 74 = 64 to bass ch 2"). For
+  synths that learn only from a change: change the default and send again.
+
+Not built, needs design first: undo; the controller buttons other than the encoders,
+start/stop, footswitch 1 and tempo; the user script interpreter (later, as planned).
 
 ## 7. Device mapping layer (agreed 2026-11-18)
 Hardware details (BCR32 included) are unknown, so the engine never sees raw device MIDI.
@@ -1474,6 +1499,8 @@ then removed from this list.
   Log timestamps from the first seconds after boot are wrong. Harmless for the music.
 
 ## Changelog
+- 2.79 (2026-12-25): CC lane settings: "send for learn" sends the controller once for MIDI learn.
+- 2.78 (2026-12-25): Rest of the agreed scope built (feedback refusal on write, remix reverse, mono bend tuning, import folders, playhead arrows, group moves, demo project); not-built list reduced to undesigned items.
 - 2.77 (2026-12-25): 6f follow-ups: tty1 permission in the unit, fixed F-key slots, test rig, drum maps on F2; not-built list.
 - 2.75 (2026-12-25): Build stage opened: Milestone 8, full rewrite; scope and defaults proposed.
 - 2.76 (2026-12-25): Milestone 8 built and deployed; build choices and Pi findings listed in 6f.

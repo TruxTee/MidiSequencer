@@ -176,6 +176,18 @@ fn mono_instrument_ends_the_sounding_note_first() {
 }
 
 #[test]
+fn tune_by_pitch_bend_plays_a_poly_instrument_mono() {
+    let mut p = project(true);
+    p.rig[0].bend_tune = true;
+    let id = pattern(&mut p, 4, "synth", &[(0, 1), (1, 2)]);
+    let l = first_loop(&mut p, id);
+    l.lanes[2].set(0, Some(Val::of(24)));
+    let ev = run(&p, pat_src(id), STEP + 1);
+    let at_step: Vec<Event> = ev.iter().filter(|x| x.0 == STEP && !matches!(x.1, Event::Bend { .. })).map(|x| x.1).collect();
+    assert_eq!(at_step, vec![Event::NoteOff { inst: 0, note: 60 }, Event::NoteOn { inst: 0, note: 62, velocity: 100 }]);
+}
+
+#[test]
 fn tempo_lock_holds_for_its_step_then_the_song_tempo_returns() {
     let mut p = project(true);
     let id = pattern(&mut p, 4, "synth", &[(0, 1), (1, 1), (2, 1)]);
@@ -258,6 +270,8 @@ mod storage {
         let chain = src.chains.add(Chain::new("intro"));
         src.place(chain, pat, 0, 0);
         src.place(chain, pat, 4, 0);
+        src.pattern_book.pages.push(Page::new("drums"));
+        src.pattern_book.put(1, pat);
         let (mut lib, bad) = Library::load(&root);
         assert!(bad.is_empty());
         lib.store("intro", Template::chain(&src, chain).unwrap()).unwrap();
@@ -266,7 +280,7 @@ mod storage {
         let mut dst = Project::new("b", Vec::new());
         dst.patterns.add(Pattern::new("beat", Scale::C_MAJOR, 8));
         let t = lib.find(Shelf::Chain, "intro").unwrap().clone();
-        let (kind, id) = import(&mut dst, t, 0).unwrap();
+        let (kind, id) = import(&mut dst, t.clone(), "intro").unwrap();
         assert_eq!(kind, Kind::Chain);
         let c = dst.chains.get(id).unwrap();
         let used = c.blocks[0].pattern;
@@ -274,6 +288,12 @@ mod storage {
         assert!(c.blocks.iter().all(|b| b.pattern == used), "both blocks point at the one copy");
         assert_eq!(dst.patterns.name_of(used), "beat2");
         assert_eq!(dst.pattern_len(used), 4);
+        // Imports keep their pages, each import in a folder of its own.
+        let label = |b: &Book, id: Id| b.pages[b.page_of(id).unwrap()].label();
+        assert_eq!(label(&dst.pattern_book, used), "intro/drums");
+        assert_eq!(label(&dst.chain_book, id), "intro/main");
+        let (_, again) = import(&mut dst, t, "intro").unwrap();
+        assert_eq!(label(&dst.chain_book, again), "intro 2/main");
     }
 
     #[test]
@@ -287,4 +307,18 @@ mod storage {
         assert!(got[0].1.is_err(), "bad.scl has no count");
         assert_eq!(got[1].1.as_ref().unwrap().cents, vec![701.955, 1200.0]);
     }
+}
+
+#[test]
+fn remix_jumps_shuffle_repeat_and_reverse_and_others_play_in_place() {
+    let mut d = Driver::new(DriverKind::Remix);
+    d.p[0] = 100; // every step jumps
+    let pos: Vec<usize> = (0..96u64).map(|s| d.fire(s, 16, &[]).unwrap().pos).collect();
+    let repeats = (0..96).filter(|&s| pos[s] == (s + 15) % 16).count();
+    let mirrored = (0..96).filter(|&s| pos[s] == 15 - s % 16).count();
+    // A shuffle alone hits either about 6 times in 96.
+    assert!(repeats > 20, "repeats {repeats}");
+    assert!(mirrored > 20, "mirrored {mirrored}");
+    d.p[0] = 0; // no jumps: every step where it would be
+    assert!((0..96u64).all(|s| d.fire(s, 16, &[]).unwrap().pos == (s % 16) as usize));
 }
