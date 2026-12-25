@@ -1,7 +1,7 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 2.04
-**Stage:** Discussion, from 2026-12-13. Next milestone: workflow and UI focus, big (owner, 2026-12-13). Earlier: build 2026-12-13 (Milestone 7: chain timelines, song grid, import folders; built and deployed 2026-12-13, owner checks pending). Earlier: build 2026-12-13 (Milestone 6: hidden IDs, Euclidean editing, adding by browsing; built and deployed 2026-12-13, owner checks pending). Earlier: discussion 2026-12-13, build 2026-12-11 (Milestone 5: inbox items of 2026-12-11 and chain swing, cue marker, key map cleanup, free grid cursor; built and deployed 2026-12-11, owner checks pending). Earlier: discussion 2026-12-11, build 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules, then Notes, loop markers, feedback fix), discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
+**Version:** 2.72
+**Stage:** Discussion, from 2026-12-13. Next milestone: workflow and UI focus, big (owner, 2026-12-13). Agenda (owner, 2026-12-18): 1. complete interface rework; 2. professional code design for the whole system, inspired by NASA coding rules. Earlier: build 2026-12-13 (Milestone 7: chain timelines, song grid, import folders; built and deployed 2026-12-13, owner checks pending). Earlier: build 2026-12-13 (Milestone 6: hidden IDs, Euclidean editing, adding by browsing; built and deployed 2026-12-13, owner checks pending). Earlier: discussion 2026-12-13, build 2026-12-11 (Milestone 5: inbox items of 2026-12-11 and chain swing, cue marker, key map cleanup, free grid cursor; built and deployed 2026-12-11, owner checks pending). Earlier: discussion 2026-12-11, build 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules, then Notes, loop markers, feedback fix), discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
 
@@ -196,6 +196,14 @@ Known directions:
   Stored per project. A rig (a whole instrument list) can be stored in the library and
   opened into another project. Opening a rig replaces the project's instrument list. Loops
   whose instrument name is not in the new list stay silent until the rig is fixed.
+  Interface (owner, 2026-12-25): a rig is the library template of a routing and keeps the
+  name "rig". Rigs are listed in the library with the other templates, no screen of their
+  own; the routing screen stores and opens them.
+  Naming (owner, 2026-12-25): the project's instrument list is its rig, and the routing
+  screen is the rig screen. "Routing" is no longer a term in the interface.
+  A new project starts with a copy of the default rig from the library (owner, 2026-12-25),
+  so the first note plays at once. It replaces the separate routing file. The default rig is
+  the library rig named "default"; no extra mark (owner, 2026-12-25).
 - Drum loops (agreed 2026-12-10): a dedicated loop type. One drum loop holds several voices
   (kick, snare, hats...), each a row of steps, all sent to the loop's one instrument. Chosen
   over separate loops per voice for the overview of the whole kit and voices that can
@@ -270,6 +278,18 @@ Known directions:
     level: the pattern editor offers patterns (with their loops), the loop editor offers loops,
     including loops inside pattern templates.
   - Template and copy are independent afterwards; fixing one does not change the other.
+  - Interface (owner, 2026-12-25): the library is system-wide and sits beside all projects,
+    a universal store for every type of element. It is not part of any project screen; it is
+    reachable from wherever elements are handled. A project owns its element tree; an
+    imported element is added to that tree.
+  - Scripts and tunings follow the same rule (owner, 2026-12-25): a project copies every
+    generator script, note-effect script and Scala file it uses into its own tree. Editing
+    the library's copy never changes a project. This replaces "scripts live in the library"
+    for playback; the library only offers them.
+  - Presets belong to the project (owner, 2026-12-25), replacing global presets. The open
+    point on Shift+Return "store locally" falls away. A new project starts with the default preset set built
+    into the code; preset sets can also be stored in and opened from the library (agreed
+    2026-12-25).
   - At a pattern change, loops of the old pattern stop (sounding notes get note-off) and loops
     of the new pattern start.
   - Pattern length is a pattern parameter, in steps, separate from its loops' lengths
@@ -321,6 +341,10 @@ Known directions:
     child books, e.g. a chain brings its pattern pages into the pattern book. The imported
     parent refers to those pages.
   - Slots on any page are never reordered.
+  - Books by level (owner, 2026-12-25): the project keeps all three books in its data, so an
+    element can be used by any parent. Each book is shown where its elements are added: the
+    project screen shows the song book, the song screen the chain book, the chain screen the
+    pattern book. Loops have no book; they live in their pattern.
   - Deleting a page is refused while any element refers to one of its slots. The screen lists
     the blocking elements so they can be cleared by hand.
   - The playing scale is set per song.
@@ -540,8 +564,7 @@ Known directions:
   inside a pattern. Lanes and loops can be moved up and down to set the order.
   - Why: top entries hold the longer, standard idea; entries below add the variations, so
     the variation is heard where they collide.
-  - The chain timeline follows it too: on equal start steps the bottom row wins (flipped
-    from Milestone 7's top row; see Notes).
+  - The chain follows it too: on equal start steps the rightmost track wins (2026-12-25).
 - Every setting is reachable from system lanes (owner, 2026-12-18): practically every setting
   in the system (drivers, generators, note effects, matrices, instruments, ...) can be set
   from a system lane at any step, with ramping like a CC. Since lanes can take matrix
@@ -576,13 +599,202 @@ Known directions:
   5. Output in one burst at the same timestamp: CCs and pitch bend (including Scala tuning
      bend) first, then note on.
   A time offset for CCs, for synths that lag, only if a real synth shows the problem.
+- Focus is dropped (owner, 2026-12-25): no element is "in focus" any more.
+- Step programming F-keys (agreed 2026-12-25): F1 On (no presets, step keys toggle), F2 Note
+  (degree or drum sound; `-`/`+` octave), F3 Vel, F4 Len, F5 CC (`-`/`+` mode: lock,
+  constant, latch), F6 Rtch (hits; `-` velocity ramp, `+` pitch ramp), F7 Sys (value and
+  trigger SCs; mode for value SCs), F8–F11 free, F12 properties.
+  Built-in presets: Note degrees 1–5, octave −2..+2 (default 0); drum map sounds; Vel 40,
+  64, 90, 110, 127; Len ½, 1, 2, 4 steps; CC 0, 32, 64, 96, 127; Rtch 2, 3, 4, 6, 8 hits;
+  value SCs min, ¼, ½, ¾, max of their range; trigger SCs the triggers available.
+  Never silent (owner, 2026-12-25): On writes nothing; empty cells play the lane default.
+  New loops default to velocity 100, length 1 step, note degree 1 octave 0. The velocity
+  default is at least 1.
+- Events merge into system lanes (owner, 2026-12-25): an event is a trigger SC, an SC with no
+  value that fires once on its step (e.g. "reseed vel"). The event lane type is gone; value
+  SCs and trigger SCs share system lanes.
+- Gaps closed (agreed 2026-12-25):
+  - Context: a pattern played alone takes tempo, swing and grid from the song and chain
+    navigated through to reach it.
+  - Copy: in a book overlay, `^` on an element makes an auto-renamed copy in the next free
+    slot.
+  - Book pages: the cursor moves up onto the page line; `^` adds a page, Return renames,
+    Backspace deletes (refused while in use, blockers listed).
+  - Backspace on an element in a book deletes it (refused while in use, blockers listed).
+  - Compose/perform mode is dropped until it has a job (its only effect was jump timing).
+  - Project name: `^` on the home screen asks for it; project properties have a name row.
+  - Preset sets: project properties have "store presets in library" and "open presets from
+    library", next to the rig rows.
+  - Mute and solo in editors: M/S cells at the start of each voice row in the group view and
+    on the loop's title line in the loop editor; Return toggles.
+  - Firing an event by hand is dropped: reseeding by hand is the generator overlay's Reseed.
+  - Library browser: Backspace deletes an item; renaming is storing again under the new name.
+  - Files into the library stay outside the interface: an import folder on the Pi, filled
+    from the laptop, listed by the browser. Scripts and drum maps are edited as files on the
+    laptop for now.
+- Base interface first (owner, 2026-12-25): the goal is a coherent, working, smooth interface
+  built on scrolling through lists; shortcuts come later as an optimisation. ö/ä position
+  jumps are dropped for now.
+- Universal navigation (owner, 2026-12-25, for the workflow and UI milestone): all F-key
+  shortcuts are cleared for now, on every screen, the step editor included. Navigation is
+  built from the cursor (arrow keys), Return, Esc, `^` and Del alone. The separate manager
+  entries go. Tab stays: more or less detail. The F-key row stays on screen; the F-keys get
+  shortcuts assigned at the end of development (owner, 2026-12-25).
+- Ordered lists (owner, 2026-12-25): in every list of elements in order, `^` adds a new
+  element below the highlighted one. Each such list starts with a `°` row, so a new element
+  can go before the first real one.
+- Assembly screens (owner, 2026-12-25): the main screen of every level is its assembly
+  screen, where its children are put in order (project: songs; song: chains; chain: pattern
+  blocks; pattern: loops). `^` opens the child book as an overlay to pick from; the pick goes
+  in below the highlight. The book also offers "new", which creates a child and goes straight
+  to its assembler or editor.
+- Opening from the library (agreed 2026-12-25): the book overlay offers "library" next to
+  "new". It browses library templates of the book's type; a pick is copied into the project
+  and placed like any book pick.
+- Storing to the library (agreed 2026-12-25): every element's properties have a row "store in
+  library", which saves the element with all its children. Loops and groups have it in their
+  own properties overlay.
+- F12 properties (owner, 2026-12-25): everything that is not assembling or editing sits in
+  the level's properties overlay, opened with F12 on every level. F12 is the one F-key left.
+  Inside it the standard navigation applies (arrows, Return deeper or edit, Esc back); F12
+  closes it again. The project's properties hold its rig; Return there opens the rig screen.
+  The project screen itself is only the song sequence, starting with its `°` row.
+  Not nested (owner, 2026-12-25): every level has exactly one assembly screen and one
+  properties overlay. Anything inside them (e.g. the rig screen inside the project's
+  properties) is reached with Return and left with Esc, never with another F12. F12 separates
+  composing (assembly and editing) from setup jobs (properties).
+- Screen layout, universal (owner, 2026-12-25): in assemblers and editors the larger left
+  part of the screen is the assembly area; a narrower slice on the right holds additional
+  commands and menus. Every container is separated by frame characters.
+- Sub-screens, universal (owner, 2026-12-25): every sub-screen is an overlay with a frame and
+  a margin to the screen border. Whatever stays visible outside it is dimmed. Nested overlays
+  all have the same size and margin; each covers the one beneath (agreed 2026-12-25).
+- Song properties (agreed 2026-12-25): name, tempo, root, scale (or .scl file), grid.
+- Moving elements (agreed 2026-12-25): Shift + Up/Down moves the highlighted element one place
+  in any ordered list. On the chain, Shift + Up/Down moves a block in time (one line) and
+  Shift + Left/Right moves it between tracks.
+- Two cursors (owner, 2026-12-25): a playhead cursor shows the play position, next to the
+  operation cursor, which stays as it is. The view follows the operation cursor only; a
+  playhead off screen is shown by an arrow at the top or bottom edge (agreed 2026-12-25).
+- Free cursor (owner, 2026-12-25): the cursor owns the whole screen with no restrictions. The
+  arrow keys cross frame borders, e.g. from the assembly area into the right slice and back.
+- Song drivers and the song matrix are composing, not setup, and not assembly (owner,
+  2026-12-25): they are entries in the song screen's right-slice list; Return opens each on
+  a screen of its own, Esc returns.
+- Chain assembly (owner, 2026-12-25): on the timeline `^` opens the pattern book; the picked
+  pattern lands at the cursor cell, on its page's row. "After the last block" (snap to last)
+  is dropped.
+- Chain assembler (owner, 2026-12-25; replaces the grid of Milestone 7 and the line above):
+  assembly happens in the assembler, never by opening the child.
+  - Time runs down the screen. The first column is the step number.
+  - A new chain's first pattern goes in at step 1. The next line's number is simply the next
+    block's start step (condensed view).
+  - Tab expands the list to one line per step.
+  - The step numbers (block lines or single steps) scroll on far past the end, so the cursor
+    can be placed after a pause: the cursor simply moves down past the end through empty
+    lines (owner, 2026-12-25). In the condensed view the empty lines past the end count in
+    song-grid units (49, 65, 81 at grid 16); in the expanded view single steps (agreed
+    2026-12-25).
+  - Expanded view: a step already covered by a block in that track shows `!`. A pattern can
+    still be inserted there (owner, 2026-12-25); as before, a block starting cuts the one
+    before it in its track.
+  - Precedence (owner, 2026-12-25): per instrument, the block that started most recently
+    plays; on equal start steps the rightmost track wins (track 1 holds the standard idea,
+    tracks to its right the variations). Replaces "the bottom row wins".
+  - The chain's properties have a "tracks" setting: the number of columns for parallel
+    patterns (replaces rows from pages).
+- Transport by level (owner, 2026-12-25): Space plays the level you are on. Project screen:
+  the song sequence; song: the song; chain: the chain; pattern screen and editors: the
+  pattern on repeat.
+- Markers by level (agreed 2026-12-25): loop in, loop out and cue work on every level that
+  orders time (project, song, chain). Only the level being played obeys its markers; the
+  markers of the levels below are ignored. Example: loop two chains of a song by placing
+  loop in and loop out around them in the song's list and playing from the song screen.
+- Transport and marker keys (owner, 2026-12-25), on the navigation block above the arrows:
+  PgUp sets the cue, PgDn jumps to the cue, Home sets loop in, End sets loop out, Del toggles
+  the loop. Ins is free. Backspace takes over Del's old role (delete, clear) everywhere.
+  PgUp, Home and End set their marker on the cursor's line (agreed 2026-12-25); `-` and `.`
+  lose their transport roles.
+  Display (agreed 2026-12-25): a narrow marker column next to the step number or list
+  position shows `[` loop in, `]` loop out, `>` cue. With the loop toggled off the brackets
+  are dimmed.
+  New chains, songs and projects start without markers (owner, 2026-12-25); the automatic
+  loop around a new chain and the loop out that follows its end are dropped.
+  Open, parked for the editor discussion: Home/End no longer cycle a parameter's second
+  axis (octave, CC mode, ratchet ramps); that axis needs another key. Resolved below.
+- Step programming keys (owner, 2026-12-25): F-key shortcuts return, reserved for step
+  programming only. An F-key selects a function (parameter) and cycles its main preset
+  axis. `-` and `+` take over Home/End for the further axes, following the parameter
+  dimensions rule: one extra axis, `-`/`+` step it down/up; two extra axes, `-` cycles the
+  first and `+` the second. F12 stays properties.
+- Loop editor layout (owner, 2026-12-25): by default all lanes show as rows, steps as
+  columns. Tab collapses to one row per voice that shows each step's velocity.
+  Velocity signs (agreed 2026-12-25): four levels `░ ▒ ▓ █` (code page 437 shade blocks,
+  to confirm in the Pi's Terminus font); ASCII fallback `. o O @`. `-` marks no value, step
+  off or zero.
+  Width (agreed 2026-12-25): 3 characters per step (lane label about 8, 16 steps, right
+  slice about 24 of the 84 columns). Longer values are cut to 3; the cell under the cursor
+  shows in full on the info line.
+  Step keys (agreed 2026-12-25): `1–8` for steps 1–8, `Q–I` for steps 9–16. With 32 steps
+  later, the same 16 keys act on the visible 16-step window.
+  Lane choice (agreed 2026-12-25): step keys write into the lane on the operation cursor's
+  row. An F-key moves the cursor to its function's lane; pressing it again cycles the
+  presets. With several lanes of one function the F-key goes to the nearest; arrows reach
+  the others.
+  Adding lanes (agreed 2026-12-25): `^` opens a small choice overlay of lane types (note,
+  velocity, length, CC, ratchet, system); the lane goes in below the highlight. A CC
+  lane asks for its controller number.
+  Right slice (agreed 2026-12-25): drivers, generators, note effects, matrix connections
+  (sends and takes); Return opens each as an overlay. Euclid is a driver in the driver list,
+  not an editor mode of its own. Properties: name, destination, length, swing, choke, group,
+  loop-wide note.
+  Lane settings (agreed 2026-12-25): Return on a lane's label opens its settings as an
+  overlay: its own driver list and default value. The value form (absolute `64`, difference `+10`,
+  multiplier `*0.75`) is part of each value, for CC and SC alike, presets included (owner,
+  2026-12-25).
+  Cells (agreed 2026-12-25): Return on a step cell types an exact value into that step only.
+  New presets are made only in the preset drawer, with `^`; Return there edits the selected
+  preset.
+  Clearing (agreed 2026-12-25): Backspace on a cell clears that step back to the lane
+  default. Holding Backspace while hitting step keys clears those steps in the cursor's
+  lane. Backspace in the drawer deletes the selected preset.
+  Groups (owner, 2026-12-25): a group's editor stacks its voices with their lanes; it opens
+  collapsed by default (one velocity row per voice, the drum overview). Tab expands. In the
+  collapsed view the step keys act on the voice under the cursor. Right slice: the group's
+  driver list. Properties: the group's name. Voices keep their own loop settings, reached
+  through their rows (agreed 2026-12-25).
+- Pattern assembly (owner, 2026-12-25): the loop list is an ordered list with groups and
+  their voices, starting with `°`. Loops have no book, so `^` opens a small choice overlay:
+  new loop, new group, or library (browses loop and group templates). The new element goes in below the highlight and opens in
+  its editor. A choice overlay is small and not a sub-screen, so it keeps its own size.
+  With the cursor on a group or one of its voices, "new loop" adds a voice to that group below
+  the highlight; "new group" starts a separate group after it (agreed 2026-12-25).
+  Mute and solo (agreed 2026-12-25): two narrow columns M and S in the loop list; Return on a
+  cell toggles it.
+  Right slice: the 4 x 4 pattern matrix (Return opens it). Properties: name, length, swing,
+  home scale (agreed 2026-12-25, good for now).
+- Rig screen (agreed 2026-12-25): an ordered list of instruments starting with `°`. `^` adds
+  an instrument below the highlight (no book, no overlay). Return opens its settings: name,
+  port, channel, mono/poly, drum map, tune by pitch bend, bend range. Backspace deletes it.
+  The project's properties list three rig rows (agreed 2026-12-25): rig (Return opens the rig
+  screen), store rig in library, open rig from library.
+- Home screen (owner, 2026-12-25; replaces "the home screen is the project screen"): a real
+  home screen above all projects, where a project is loaded. The project screen exits to
+  home. The system holds several projects.
+  Content for now (owner, 2026-12-25): only the project list. Arrows select, Return opens,
+  `^` creates a project (with the default rig), Backspace deletes; Esc does nothing at the top.
+- 16 steps first (owner, 2026-12-25): the reworked interface is built for a 16-step
+  sequencer, designed so that 32 steps can be added later without complication. Both senses
+  (owner, 2026-12-25): loops hold at most 16 steps for now, and the editor and step keys show
+  a 16-step window. 32 later means longer loops seen through that window.
 - Key roles, the same on every screen (owner, 2026-12-16, for the workflow and UI milestone):
-  - `^`: new. Creates whatever can be created in the current context. In preset lists it
+  - `^`: new. Creates whatever can be created in the current context. On assembly screens it
+    opens the child book, whose "new" creates (2026-12-25). In preset lists it
     creates a new preset (today Return does that); Return edits the selected preset's value.
   - Open: whether `^` also adds an existing element to a chain or song (today F1 Add).
   - Return: deeper. Open, edit, enter.
   - Esc: back. Leave, close.
-  - Del: delete, clear.
+  - Del: delete, clear. Moved to Backspace (2026-12-25); Del now toggles the loop.
 
 Consequence: the core must make new ideas cheap to try. Extensibility is a first-class requirement.
 
@@ -598,6 +810,8 @@ Consequence: the core must make new ideas cheap to try. Extensibility is a first
 - **Role split:** The BCR32 runs in controller mode only. Its built-in sequencer is not used.
   The Pi holds all sequencing logic: everything the BCR32 sequencer does, built new, plus much more.
 
+- **No backward compatibility in early development** (owner, 2026-12-25): older state files,
+  library files and test data need not load. No conversion code; old state can be dropped.
 - **Roles:** Owner directs; Claude writes the code.
 - **Engine language:** Rust (confirmed 2026-11-18).
   - Targets: `arm-unknown-linux-gnueabihf` (Zero W, ARMv6) now, `aarch64-unknown-linux-gnu` (Pi 4/5) later. Same source.
@@ -1130,10 +1344,76 @@ then removed from this list.
 - Pi clock after boot: the Zero has no battery clock and the read-only root keeps the saved time
   from advancing, so the clock starts at the last writable boot until network time corrects it.
   Log timestamps from the first seconds after boot are wrong. Harmless for the music.
-- Chain timeline tie-break: per instrument, on equal start steps the bottom row wins, not the
-  top row (universal "lowest wins", 2026-12-18). Flip the rule and its test.
 
 ## Changelog
+- 2.72 (2026-12-25): Value form is part of each CC and SC value, presets included; no lane setting.
+- 2.71 (2026-12-25): Step F-keys and built-in presets; safe lane defaults, velocity default at least 1.
+- 2.70 (2026-12-25): Events become trigger SCs in system lanes; the event lane type goes.
+- 2.69 (2026-12-25): Firing events by hand dropped; Reseed in the generator overlay covers it.
+- 2.68 (2026-12-25): Interface gaps closed: context, copy, pages, book delete, mode dropped, project name, preset sets, editor mute/solo, library housekeeping and import.
+- 2.67 (2026-12-25): Focus dropped; home and rig screens delete with Backspace.
+- 2.66 (2026-12-25): Pattern choice overlay gains "library" for loop and group templates.
+- 2.65 (2026-12-25): "Store in library" row in every element's properties.
+- 2.64 (2026-12-25): Book overlay offers "library" next to "new".
+- 2.63 (2026-12-25): Group right slice: driver list; properties: name.
+- 2.62 (2026-12-25): Group editor opens collapsed (one velocity row per voice); Tab expands.
+- 2.61 (2026-12-25): Clearing with Backspace: cell, held with step keys, or a preset in the drawer.
+- 2.60 (2026-12-25): Return on a cell types its exact value; presets are made only in the drawer with ^.
+- 2.59 (2026-12-25): Return on a lane label opens its settings: driver list, default, CC value form.
+- 2.58 (2026-12-25): Loop right slice: drivers, generators, effects, matrix connections; Euclid is a driver; loop properties listed.
+- 2.57 (2026-12-25): ^ in the loop editor offers lane types; a CC lane asks for its number.
+- 2.56 (2026-12-25): Step keys write the cursor's lane; F-keys jump to their function's lane and cycle presets.
+- 2.55 (2026-12-25): Step keys 1–8 and Q–I for 16 steps; later the same keys on the visible window.
+- 2.54 (2026-12-25): Loop editor: 3 characters per step; full value of the cursor cell on the info line.
+- 2.53 (2026-12-25): Velocity shown as shade blocks (ASCII fallback); - for no value, off or zero.
+- 2.52 (2026-12-25): Loop editor: all lanes as rows by default; Tab collapses to one velocity row per voice.
+- 2.51 (2026-12-25): Step programming: F-keys select a function and cycle its main axis; - and + cycle further axes.
+- 2.50 (2026-12-25): Pattern right slice: 4 x 4 matrix; properties: name, length, swing, home scale.
+- 2.49 (2026-12-25): Shift + arrows move elements in ordered lists and blocks on the chain.
+- 2.48 (2026-12-25): Loop list gets M and S columns, toggled with Return.
+- 2.47 (2026-12-25): Inside a group, new loop adds a voice; new group goes after it.
+- 2.46 (2026-12-25): Pattern: ^ opens a two-line choice, new loop or new group.
+- 2.45 (2026-12-25): View follows the operation cursor; an edge arrow points to an off-screen playhead.
+- 2.44 (2026-12-25): A playhead cursor joins the operation cursor.
+- 2.43 (2026-12-25): Base interface first, shortcuts later; ö/ä jumps dropped.
+- 2.42 (2026-12-25): New chains, songs and projects start without markers.
+- 2.41 (2026-12-25): Marker column: [ loop in, ] loop out, > cue; dimmed when the loop is off.
+- 2.40 (2026-12-25): Marker keys act on the cursor line; - and . freed.
+- 2.39 (2026-12-25): Parked: a new key for the parameter second axis, for the editor discussion.
+- 2.38 (2026-12-25): Marker keys: PgUp cue, PgDn jump to cue, Home/End loop in/out, Del toggles loop; Backspace deletes.
+- 2.37 (2026-12-25): Markers on every time-ordering level; only the playing level obeys its markers.
+- 2.36 (2026-12-25): Space plays the level you are on.
+- 2.35 (2026-12-25): Chain tracks: rightmost wins on equal starts; the bottom-row Note is dropped.
+- 2.34 (2026-12-25): Chain: empty lines past the end in grid units; expanded view marks covered steps with ! but allows inserts.
+- 2.33 (2026-12-25): Chain: pauses by moving the cursor down past the end through empty lines.
+- 2.32 (2026-12-25): Chain assembler: time runs down, step-number column, Tab expands to single steps, tracks setting for parallel columns.
+- 2.31 (2026-12-25): Chain: ^ book pick lands at the cursor cell; snap to last dropped.
+- 2.30 (2026-12-25): F-key row stays; shortcuts assigned at the end of development.
+- 2.29 (2026-12-25): Nested overlays share one size and margin, each covering the one beneath.
+- 2.28 (2026-12-25): Sub-screens are framed overlays with a margin, the rest dimmed; song properties fixed.
+- 2.27 (2026-12-25): Free cursor crosses frame borders; song drivers and matrix opened from the right-slice list.
+- 2.26 (2026-12-25): Layout: wide assembly area left, narrow command slice right, all containers framed; song drivers and matrix get own screens.
+- 2.25 (2026-12-25): Project properties: rig, store rig in library, open rig from library.
+- 2.24 (2026-12-25): Properties are not nested: one assembly and one properties per level; inside, Return/Esc.
+- 2.23 (2026-12-25): Rig screen: ordered instrument list, ^ adds, Return opens settings, Del deletes.
+- 2.22 (2026-12-25): Properties use standard navigation, F12 closes; rig lives in project properties.
+- 2.21 (2026-12-25): Every level's main screen assembles; ^ opens the child book with "new"; F12 properties overlay on every level.
+- 2.20 (2026-12-25): Ordered lists: ^ adds below the highlight; each starts with a ° row.
+- 2.19 (2026-12-25): Home screen holds only the project list, with the universal keys.
+- 2.18 (2026-12-25): Default rig = library rig named "default"; a real home screen loads projects, project exits to home.
+- 2.17 (2026-12-25): New projects start with a copy of the library's default rig; routing file goes.
+- 2.16 (2026-12-25): The project's instrument list is its rig; routing screen renamed rig screen.
+- 2.15 (2026-12-25): No backward compatibility in early development; preset conversion dropped.
+- 2.14 (2026-12-25): 16 steps means both: loop length limit and a 16-step editor window.
+- 2.13 (2026-12-25): Tab stays; interface built for 16 steps, open to 32 later.
+- 2.12 (2026-12-25): All F-key shortcuts cleared; universal navigation with arrows, Return, Esc, ^, Del; home is the project screen.
+- 2.11 (2026-12-25): Books stay in project data; each is shown at the level that adds its elements.
+- 2.10 (2026-12-25): New projects start with the built-in preset set; preset sets as library templates.
+- 2.09 (2026-12-25): Presets belong to the project; old global presets copied in on load.
+- 2.08 (2026-12-25): Projects copy the scripts and Scala files they use into their own tree.
+- 2.07 (2026-12-25): Library is system-wide, reachable wherever elements are handled, not a project screen.
+- 2.06 (2026-12-25): Rig keeps its name; rigs live in the library, no screen of their own.
+- 2.05 (2026-12-18): Agenda: interface rework, then code design inspired by NASA coding rules.
 - 2.04 (2026-12-18): Loop groups get a driver list; voices follow it by default.
 - 2.03 (2026-12-18): Differences and multipliers apply to the own value; CC lanes get the same three forms.
 - 2.02 (2026-12-18): SC locks end when their block stops; SC values absolute, difference or multiplier.
