@@ -6,7 +6,7 @@ use crate::keys::KeyEvent;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
 pub const PORT: u16 = 7700;
@@ -25,7 +25,7 @@ impl Display {
 
     /// A writer thread that sends every frame to `sink`.
     pub fn add_sink(&mut self, mut sink: impl FnMut(&[u8]) + Send + 'static) {
-        let (tx, rx): (SyncSender<Arc<Vec<u8>>>, Receiver<Arc<Vec<u8>>>) = sync_channel(4);
+        let (tx, rx) = sync_channel::<Arc<Vec<u8>>>(4);
         std::thread::spawn(move || {
             for frame in rx {
                 sink(&frame);
@@ -58,11 +58,10 @@ pub fn serve(port: u16, keys: SyncSender<KeyEvent>, display: &mut Display) -> st
     let writer = current.clone();
     display.add_sink(move |frame| {
         let mut g = writer.lock().unwrap();
-        if let Some(s) = g.as_mut() {
-            if s.write_all(frame).is_err() {
+        if let Some(s) = g.as_mut()
+            && s.write_all(frame).is_err() {
                 *g = None;
             }
-        }
     });
     std::thread::spawn(move || {
         for conn in listener.incoming().flatten() {

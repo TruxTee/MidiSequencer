@@ -24,6 +24,9 @@ export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_LIBDIR="$SR/pc"
 export CFLAGS_arm_unknown_linux_gnueabihf="-D_TIME_BITS=64 -D_FILE_OFFSET_BITS=64"
 
 cd "$ROOT/engine"
+# Gate: zero Clippy warnings and every test passing, or nothing is deployed.
+cargo clippy -q --all-targets -- -D warnings
+cargo test -q
 cargo zigbuild -q --release --target arm-unknown-linux-gnueabihf.2.41
 BIN=target/arm-unknown-linux-gnueabihf/release/seq-engine
 
@@ -32,7 +35,7 @@ BIN=target/arm-unknown-linux-gnueabihf/release/seq-engine
 # mid-deploy leaves each file old or new, never half written.
 D=/data/seq
 "${SSH[@]}" "mkdir -p $D/engine $D/profiles $D/incoming"
-scp -q "$BIN" routing.json "$ROOT/profiles/"*.json \
+scp -q "$BIN" "$ROOT/profiles/"*.json \
   "$ROOT/pi/rtpmidid.ini" "$ROOT/pi/rtpmidid.service" "$ROOT/pi/seq-engine.service" \
   "$ROOT/pi/console-setup" "$ROOT/pi/root-install.sh" "$PI:$D/incoming/"
 "${SSH[@]}" "set -e
@@ -40,7 +43,7 @@ scp -q "$BIN" routing.json "$ROOT/profiles/"*.json \
   chmod +x seq-engine
   sync
   if [ -f ../engine/seq-engine ]; then ln -f ../engine/seq-engine ../engine/seq-engine.prev; fi
-  mv seq-engine routing.json ../engine/
+  mv seq-engine ../engine/
   mv rtpmidid.ini ../
   for p in *.json; do mv \"\$p\" ../profiles/; done
   sync

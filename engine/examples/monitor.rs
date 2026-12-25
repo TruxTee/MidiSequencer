@@ -16,7 +16,8 @@ fn main() {
         });
     println!("listening on {}", inp.port_name(&port).unwrap());
     let t0 = Instant::now();
-    let log: Arc<Mutex<Vec<(f64, Vec<u8>)>>> = Arc::default();
+    // Arrival time in ms and the raw message.
+    let log = Arc::new(Mutex::new(Vec::<(f64, Vec<u8>)>::new()));
     let l2 = log.clone();
     let mut inp = inp;
     inp.ignore(midir::Ignore::None);

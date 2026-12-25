@@ -70,6 +70,7 @@ impl Screen {
     }
 
     /// A single-line frame with `title` in its top edge; the inside is cleared.
+    #[allow(clippy::too_many_arguments)]
     pub fn frame(&mut self, x: usize, y: usize, w: usize, h: usize, title: &str, fg: u8, bg: u8) {
         if w < 2 || h < 2 {
             return;

@@ -1,7 +1,7 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 2.73
-**Stage:** Discussion, from 2026-12-13. Next milestone: workflow and UI focus, big (owner, 2026-12-13). Agenda (owner, 2026-12-18): 1. complete interface rework; 2. professional code design for the whole system, inspired by NASA coding rules. Earlier: build 2026-12-13 (Milestone 7: chain timelines, song grid, import folders; built and deployed 2026-12-13, owner checks pending). Earlier: build 2026-12-13 (Milestone 6: hidden IDs, Euclidean editing, adding by browsing; built and deployed 2026-12-13, owner checks pending). Earlier: discussion 2026-12-13, build 2026-12-11 (Milestone 5: inbox items of 2026-12-11 and chain swing, cue marker, key map cleanup, free grid cursor; built and deployed 2026-12-11, owner checks pending). Earlier: discussion 2026-12-11, build 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules, then Notes, loop markers, feedback fix), discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
+**Version:** 2.76
+**Stage:** Build, opened 2026-12-25 (owner: "full build. discussion finished, start building"): Milestone 8, the big rewrite with the full architecture (section 6f); scope approved 2026-12-25, built and deployed 2026-12-25, owner checks pending. Earlier: discussion 2026-12-13 to 2026-12-25 (interface rework, coding rules). Earlier: build 2026-12-13 (Milestone 7: chain timelines, song grid, import folders; built and deployed 2026-12-13, owner checks pending). Earlier: build 2026-12-13 (Milestone 6: hidden IDs, Euclidean editing, adding by browsing; built and deployed 2026-12-13, owner checks pending). Earlier: discussion 2026-12-13, build 2026-12-11 (Milestone 5: inbox items of 2026-12-11 and chain swing, cue marker, key map cleanup, free grid cursor; built and deployed 2026-12-11, owner checks pending). Earlier: discussion 2026-12-11, build 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules, then Notes, loop markers, feedback fix), discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
 
@@ -832,6 +832,14 @@ Consequence: the core must make new ideas cheap to try. Extensibility is a first
     The script interpreter is the one dynamic part.
   - Zero warnings; Clippy with a chosen set of strict lints runs as a gate in the deploy
     script.
+- **Big rewrite** (owner, 2026-12-25): model.rs and ui.rs are rewritten on the new design; the
+  sequencer keeps its timing core (anchor-based tick math, fixed timed queue, voice arrays
+  allocated once) and is reworked around it. Points: compatibility code deleted; focus,
+  clipboard, default loop markers, the Euclid mode and the event lane removed; loops hold an
+  ordered lane list with declared kinds; the interface is a level plus an overlay stack with
+  universal keys in one place; one declared field table for properties, lane settings and
+  the rig; books as ID-keyed stores with pages as named lists; names follow the glossary;
+  ui.rs split per level and overlay; coding rules applied (Clippy gate in deploy).
 - **Roles:** Owner directs; Claude writes the code.
 - **Engine language:** Rust (confirmed 2026-11-18).
   - Targets: `arm-unknown-linux-gnueabihf` (Zero W, ARMv6) now, `aarch64-unknown-linux-gnu` (Pi 4/5) later. Same source.
@@ -1340,6 +1348,79 @@ No open points left (2026-12-13).
   block); the chain grid by hand on the PCR32 and on a real keyboard (Shift + arrows only in
   tests); the block settings box by hand.
 
+## 6f. Milestone 8: the big rewrite, full architecture (build opened 2026-12-25)
+Scope: everything agreed in section 3, the Inbox and Decisions up to version 2.74, built in
+full on the rewritten model and interface. No conversion of old files (Decisions).
+
+Build order, each part verified by tests before the next:
+1. Model. Projects on disk (one file per project, home lists them); per project an ID-keyed
+   store for songs, chains and patterns, books as pages of named ID lists; rig, presets,
+   copies of scripts and Scala files. Chains with tracks, blocks at absolute steps and
+   markers; songs and the song sequence with markers. Patterns with ordered loops and
+   groups; loops with ordered lanes of declared kinds (note, velocity, length, CC, ratchet,
+   system). Library system-wide, copies only. Default rig = library rig "default".
+2. Sequencer. Timing core kept. Step evaluation in the agreed order: drivers, generators,
+   pattern matrix, song matrix, combine (gains, lowest wins, clamp, mono/poly), output (CCs
+   and pitch bend before note on), note effects. Markers obeyed by the playing level only.
+3. Architecture parts: drivers (lists on loop, group and lane; on/off switch; song drivers
+   sd1..sd8), generators, note effects, the 4 x 4 and 8 x 8 matrices with feedback refusal on
+   edit and on write, system lanes with value and trigger SCs, locks, value forms, Scala
+   tuning by pitch bend.
+4. Interface: home, levels, overlay stack, universal keys, the vertical chain assembler,
+   loop and group editors, F12 properties, right slices, rig, library access, playhead.
+5. Controller: encoders and lights on the cursor's lane, 16 steps.
+6. Deploy to the Pi; the old state is kept as a backup file and not loaded.
+
+Defaults for parts not designed in discussion (for owner approval):
+- Scripts: drivers, generators and note effects are built-in types in M8, listed in the
+  library like scripts. A user script language and its interpreter come later; the bounded
+  budget rule applies then.
+- Drivers: step (length, restart on/off), Euclid (steps, pulses, rotation, restart), clock
+  divider (divide or multiply the step rate), remix (seeded: plays loop steps in a shuffled
+  order, repeats and reverses, bursts of 1..8 hits per step through the timed queue; on
+  release the step clock resumes where it would be).
+- Generators: LFO (today's modulators carried over), randomizer (seeded value in a range),
+  Turing Machine (bit loop, length, change probability). Each outputs -1..1, added to the
+  lane's value scaled by depth with an offset, as today's modulators; advance on step or on
+  pulse.
+- Note effects: echo (time, repeats, velocity drop, pitch step), chance (drop probability),
+  chord (scale degrees added above), transpose (degrees), arpeggiator (spreads a step's
+  notes over the step, holding them until the next notes).
+- Matrices: overlay grids of crossings -1..1. A lane's sends and takes (bus and gain) sit in
+  the loop's right-slice "matrix" overlay.
+- System controllers: every numeric field of the declared field table is an SC, so the
+  field table is the SC registry (tempo, swings, driver switches and settings, generator
+  settings, effect settings, matrix crossings). Triggers: reseed per generator. Locks end
+  when the writing block stops.
+- Scala: .scl files in the library import folder; a song's scale picks a built-in scale or
+  a project copy of a .scl; "tune by pitch bend" with a bend range per instrument, mono.
+- Storage: /data/seq/projects/<name>.json, /data/seq/library/ as now, last open project
+  remembered.
+
+Built 2026-12-25. Verified: 29 tests (playback timing, markers, tracks, tempo locks, storage,
+library, interface key paths), zero Clippy warnings (now a deploy gate), a key-driven run on
+the laptop and on the Pi (worst lateness 1.15 ms, slowest frame 3.3 ms). Not built: the
+demo project example; the user script interpreter (later, as planned).
+Choices made during the build, for owner review:
+- Chain: Shift + Up/Down moves a block one step in the expanded view, one song-grid unit in
+  the condensed view.
+- Loop out set on a line marks the end of that line.
+- A tempo written by a system lane takes effect from the step that writes it.
+- The preset drawer sits in the editor's right slice below the parts and lists the selected
+  function's presets: Return edits, `^` adds, Backspace deletes.
+- A step key writing the value a step already holds clears that step.
+- Editors: Backspace on a lane label deletes the lane; `^` on a group's title adds a voice.
+- Loop properties "note" is the note lane's default (the loop-wide note).
+- Lane settings: default, own drivers, "follow loop drivers". Matrix links: one take per lane.
+- Velocity signs use the ASCII fallback: the Pi's Terminus font has no `▓` (checked).
+- Controller: in the editors the 16 encoders act on the cursor's lane; push toggles a note
+  step's gate, or sets and clears a cell.
+- Deploy: the old state and library were moved aside (state.before-m8.json,
+  library.before-m8); the library rig "default" holds track1-track4 on Laptop, channels 1-4.
+Found on the Pi, not fixed (existed before): tty1 loses the engine's write permission at
+reboot (the deploy only fixes it when a unit file changes); no keyboard was found; the card
+root's read-only remount took over five minutes after this deploy wrote a unit.
+
 ## 7. Device mapping layer (agreed 2026-11-18)
 Hardware details (BCR32 included) are unknown, so the engine never sees raw device MIDI.
 - **Input:** a per-device profile file translates raw MIDI into engine actions, e.g.
@@ -1366,6 +1447,9 @@ then removed from this list.
   Log timestamps from the first seconds after boot are wrong. Harmless for the music.
 
 ## Changelog
+- 2.75 (2026-12-25): Build stage opened: Milestone 8, full rewrite; scope and defaults proposed.
+- 2.76 (2026-12-25): Milestone 8 built and deployed; build choices and Pi findings listed in 6f.
+- 2.74 (2026-12-25): Big rewrite decided: model and interface rewritten, sequencer timing core kept.
 - 2.73 (2026-12-25): Coding rules inspired by the Power of Ten.
 - 2.72 (2026-12-25): Value form is part of each CC and SC value, presets included; no lane setting.
 - 2.71 (2026-12-25): Step F-keys and built-in presets; safe lane defaults, velocity default at least 1.

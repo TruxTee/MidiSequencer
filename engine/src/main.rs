@@ -1,19 +1,20 @@
-//! The engine process: plays the project to the routed MIDI ports, takes keys (network viewer,
-//! Pi keyboard) and controller input, draws the text screen, and autosaves. Ports that drop
-//! off and come back (network sessions, USB devices) are reconnected while it runs.
-//! Usage: seq-engine [--state P] [--library DIR] [--routing P] [--profile P] [--port N]
-//!                   [--tty /dev/tty1] [--keyboard auto|PATH] [--seconds N] [--print] [--stats]
+//! The engine process: plays the open project to its rig's MIDI ports, takes keys (network
+//! viewer, Pi keyboard) and controller input, draws the text screen, and autosaves. Ports that
+//! drop off and come back (network sessions, USB devices) are reconnected while it runs.
+//! Usage: seq-engine [--data DIR] [--profile P] [--port N] [--tty /dev/tty1]
+//!                   [--keyboard auto|PATH] [--seconds N] [--print] [--stats]
+//! DIR holds projects/, library/ (its rig "default" is every new project's rig) and import/.
 
 use seq_engine::control::{Feedback, Mirror, Profile};
 use seq_engine::keys::KeyEvent;
-use seq_engine::library::Library;
-use seq_engine::midi::{Outputs, Routing};
-use seq_engine::model::Instrument;
+use seq_engine::library::{Library, Shelf, Template};
+use seq_engine::midi::Outputs;
+use seq_engine::model::{Instrument, DEFAULT_TEMPO};
 use seq_engine::ports::{wiring, Wiring};
 use seq_engine::remote::{self, Display};
 use seq_engine::screen::Screen;
 use seq_engine::sequencer::{Event, Sequencer};
-use seq_engine::state::{load, save_bytes, Autosave};
+use seq_engine::store::{save_bytes, Autosave, Store};
 use seq_engine::ui::App;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -165,9 +166,7 @@ fn latest(rx: &Receiver<Wiring>) -> Option<Wiring> {
 }
 
 fn main() {
-    let mut state_path = PathBuf::from("state.json");
-    let mut library_dir: Option<PathBuf> = None;
-    let mut routing_path = PathBuf::from("routing.json");
+    let mut data = PathBuf::from("data");
     let mut profile_path = PathBuf::from("../profiles/pcr32.json");
     let mut tty: Option<PathBuf> = None;
     let mut keyboard: Option<String> = None;
@@ -176,9 +175,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--state" => state_path = args.next().expect("--state needs a path").into(),
-            "--library" => library_dir = Some(args.next().expect("--library needs a directory").into()),
-            "--routing" => routing_path = args.next().expect("--routing needs a path").into(),
+            "--data" => data = args.next().expect("--data needs a directory").into(),
             "--profile" => profile_path = args.next().expect("--profile needs a path").into(),
             "--port" => port = args.next().and_then(|s| s.parse().ok()).expect("--port needs a number"),
             "--tty" => tty = Some(args.next().expect("--tty needs a path").into()),
@@ -191,28 +188,27 @@ fn main() {
     }
 
     on_quit_signals();
-    let routing: Routing = read_json(&routing_path);
     let profile: Profile = read_json(&profile_path);
     profile.validate().unwrap_or_else(|e| panic!("profile {}: {e}", profile_path.display()));
-    let (mut state, outcome) = load(&state_path, &routing.names());
-    println!("state {}: {:?}", state_path.display(), outcome);
-    // The routing file is the default rig for projects that have none yet.
-    if state.project.instruments.is_empty() {
-        state.project.instruments = routing.instruments.clone();
-        println!("instruments from {}", routing_path.display());
+    let store = Store::new(&data);
+    let (library, bad) = Library::load(&data);
+    println!("library {}: {} templates", data.join("library").display(), library.entries.len());
+    for b in bad {
+        println!("warning: library file {b} unreadable, skipped");
     }
-    let library_dir = library_dir.unwrap_or_else(|| state_path.with_file_name("library"));
-    if let Err(e) = std::fs::create_dir_all(&library_dir) {
-        eprintln!("library {}: {e}", library_dir.display());
-    }
-    let library = Library::load(&library_dir);
-    println!("library {}: {} templates", library_dir.display(), library.items.len());
+    let default_rig = match library.find(Shelf::Rig, "default") {
+        Some(Template::Rig(r)) => r.clone(),
+        _ => {
+            println!("warning: no library rig \"default\": new projects start without instruments");
+            Vec::new()
+        }
+    };
 
     let (in_tx, in_rx) = sync_channel::<Input>(256);
     let (key_tx, key_rx) = sync_channel::<KeyEvent>(256);
     let (wiring_tx, wiring_rx) = sync_channel::<Wiring>(4);
     let (rig_tx, rig_rx) = sync_channel::<Vec<Instrument>>(4);
-    spawn_watcher(profile.clone(), state.project.instruments.clone(), rig_rx, wiring_tx);
+    spawn_watcher(profile.clone(), Vec::new(), rig_rx, wiring_tx);
 
     // Keys come from their own threads; forward them into the one input queue.
     {
@@ -266,7 +262,7 @@ fn main() {
         feedback: None,
     };
     let first = wiring_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
-    let mut rig = state.project.instruments.clone();
+    let mut rig: Vec<Instrument> = Vec::new();
     let ports_now = first.available.clone();
     let mut needs_refresh = io.apply(first, &rig, &in_tx);
     if io.wiring.controller_in.is_none() {
@@ -275,9 +271,13 @@ fn main() {
 
     let t0 = Instant::now();
     let now = || t0.elapsed().as_nanos() as u64;
-    let seq = Sequencer::new(state.project.tempo_milli());
-    let mut app = App::new(state, seq, library);
+    let last = store.last();
+    let mut app = App::new(store, library, Sequencer::new(DEFAULT_TEMPO), default_rig);
     app.ports = ports_now;
+    if let Some(name) = last {
+        let opened = app.open_project(&name, now(), &mut |_, _| {});
+        println!("project {name}: {}", if opened { "opened" } else { "not opened" });
+    }
     let mut screen = Screen::default();
     let mut last_frame = 0u64;
     let mut mirror = Mirror::default();
@@ -287,11 +287,10 @@ fn main() {
     // Per 10 s window, for --stats.
     let (mut win_start, mut win_late, mut win_frame) = (0u64, 0u64, 0u64);
     let end = if seconds == 0 { u64::MAX } else { seconds * 1_000_000_000 };
-    let snapshot = |app: &App| serde_json::to_vec(&app.state()).unwrap_or_default();
 
     while now() < end && !QUIT.load(Ordering::Relaxed) {
-        if app.project.instruments != rig {
-            rig = app.project.instruments.clone();
+        if app.project.rig != rig {
+            rig = app.project.rig.clone();
             // Instrument numbers may have moved: stay silent until the outputs are reopened
             // for the new list, rather than play to the wrong channel.
             io.outputs.all_notes_off();
@@ -325,11 +324,10 @@ fn main() {
         let mut fb = |f: Feedback| {
             if let Some(c) = feedback.as_mut() {
                 let msg = profile.encode(f);
-                if mirror.differs(msg) {
-                    if c.send(&msg).is_ok() {
+                if mirror.differs(msg)
+                    && c.send(&msg).is_ok() {
                         mirror.sent(msg);
                     }
-                }
             }
         };
 
@@ -356,7 +354,7 @@ fn main() {
         }
         for w in app.writes.drain(..) {
             if save_tx.try_send(w).is_err() {
-                eprintln!("library write dropped: saver busy");
+                eprintln!("project write dropped: saver busy");
             }
         }
 
@@ -386,10 +384,10 @@ fn main() {
         }
 
         if autosave.due(now()) {
-            match save_tx.try_send((state_path.clone(), snapshot(&app))) {
-                Ok(()) => autosave.saved(),
-                Err(TrySendError::Full(_)) => {} // saver busy: retry next pass
-                Err(TrySendError::Disconnected(_)) => eprintln!("saver thread gone"),
+            match app.save_job().map(|job| save_tx.try_send(job)) {
+                Some(Ok(())) | None => autosave.saved(),
+                Some(Err(TrySendError::Full(_))) => {} // saver busy: retry next pass
+                Some(Err(TrySendError::Disconnected(_))) => eprintln!("saver thread gone"),
             }
         }
     }
@@ -401,7 +399,9 @@ fn main() {
     });
     println!("events sent: {sent}, worst lateness: {:.3} ms", worst_late_ns as f64 / 1e6);
     println!("frames: {frames}, slowest frame: {:.3} ms", worst_frame_ns as f64 / 1e6);
-    let _ = save_tx.send((state_path.clone(), snapshot(&app)));
+    if let Some(job) = app.save_job() {
+        let _ = save_tx.send(job);
+    }
     drop(save_tx);
     let _ = saver.join();
 }

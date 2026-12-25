@@ -1,310 +1,186 @@
-//! Step parameters and their global preset lists. A preset is what a step key writes.
+//! Step programming presets, owned by the project: per function a list of values the step
+//! keys write, the selected one, and the further axes cycled with `-` and `+`.
 
-use crate::model::{PitchRamp, VelRamp, MAX_GATE_TICKS, MAX_HITS};
+use crate::model::{Form, Func, Mode, Val};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Param {
-    On,
-    /// Scale degree, or a sound of the instrument's drum map.
-    Note,
-    Velocity,
-    Length,
-    Cc,
-    /// System events; the choices come from the loop's modulators.
-    Event,
-    Ratchet,
-}
-
-impl Param {
-    /// In F-key order: F1 is On.
-    pub const ALL: [Param; 7] = [Param::On, Param::Note, Param::Velocity, Param::Length, Param::Cc, Param::Event, Param::Ratchet];
-
-    /// Additional dimensions beside the primary value. One: Home and End step it down and up.
-    /// Two: Home cycles the first, End the second.
-    pub fn dims(self) -> &'static [Dim] {
-        match self {
-            Param::Note => &[Dim::Octave],
-            Param::Cc => &[Dim::CcMode],
-            Param::Ratchet => &[Dim::VelRamp, Dim::PitchRamp],
-            _ => &[],
-        }
-    }
-
-    pub fn index(self) -> usize {
-        Param::ALL.iter().position(|p| *p == self).unwrap_or(0)
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Param::On => "On",
-            Param::Note => "Note",
-            Param::Velocity => "Vel",
-            Param::Length => "Len",
-            Param::Cc => "CC",
-            Param::Event => "Evt",
-            Param::Ratchet => "Rtch",
-        }
-    }
-}
-
+/// A further axis of a function, beside its preset list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dim {
+pub enum Axis {
     Octave,
-    CcMode,
+    /// Lock, latch, constant.
+    WriteMode,
     VelRamp,
     PitchRamp,
 }
 
-impl Dim {
-    pub const ALL: [Dim; 4] = [Dim::Octave, Dim::CcMode, Dim::VelRamp, Dim::PitchRamp];
+pub const VEL_RAMPS: &[&str] = &["none", "up", "down", "random"];
+pub const PITCH_RAMPS: &[&str] = &["none", "up", "down"];
+pub const WRITE_MODES: &[&str] = &["lock", "latch", "const"];
 
-    pub fn index(self) -> usize {
-        Dim::ALL.iter().position(|d| *d == self).unwrap_or(0)
-    }
+impl Axis {
+    pub const ALL: [Axis; 4] = [Axis::Octave, Axis::WriteMode, Axis::VelRamp, Axis::PitchRamp];
 
     pub fn range(self) -> (i16, i16) {
         match self {
-            Dim::Octave => (OCTAVE_MIN, OCTAVE_MAX),
-            Dim::CcMode => (0, CcMode::ALL.len() as i16 - 1),
-            Dim::VelRamp => (0, VelRamp::ALL.len() as i16 - 1),
-            Dim::PitchRamp => (0, PitchRamp::ALL.len() as i16 - 1),
+            Axis::Octave => (-2, 2),
+            Axis::WriteMode => (0, 2),
+            Axis::VelRamp => (0, VEL_RAMPS.len() as i16 - 1),
+            Axis::PitchRamp => (0, PITCH_RAMPS.len() as i16 - 1),
         }
     }
 
-    /// Drawer heading text for a value.
-    pub fn label(self, v: i16) -> String {
-        match self {
-            Dim::Octave => format!("oct {v:+}"),
-            Dim::CcMode => CcMode::from_index(v).name().into(),
-            Dim::VelRamp => format!("vel {}", VelRamp::from_index(v).name()),
-            Dim::PitchRamp => format!("pch {}", PitchRamp::from_index(v).name()),
-        }
+    pub fn index(self) -> usize {
+        Axis::ALL.iter().position(|a| *a == self).unwrap_or(0)
     }
 
-    /// Compact mark appended to a value, empty for the neutral setting.
-    pub fn mark(self, v: i16) -> String {
+    pub fn text(self, v: i16) -> String {
+        let pick = |l: &[&str]| l.get(v.max(0) as usize).copied().unwrap_or("?").to_string();
         match self {
-            Dim::Octave if v != 0 => format!("{v:+}"),
-            Dim::VelRamp => ["", "/", "\\", "?"][VelRamp::from_index(v) as usize].into(),
-            Dim::PitchRamp => ["", "^", "v"][PitchRamp::from_index(v) as usize].into(),
-            _ => String::new(),
+            Axis::Octave => format!("oct {v:+}"),
+            Axis::WriteMode => pick(WRITE_MODES),
+            Axis::VelRamp => format!("vel {}", pick(VEL_RAMPS)),
+            Axis::PitchRamp => format!("pch {}", pick(PITCH_RAMPS)),
         }
     }
 }
 
-/// How a CC value is written: for one step, from a step on, or as the lane's default.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CcMode {
-    Lock,
-    Latch,
-    Constant,
-}
-
-impl CcMode {
-    pub const ALL: [CcMode; 3] = [CcMode::Lock, CcMode::Latch, CcMode::Constant];
-
-    pub fn from_index(i: i16) -> CcMode {
-        CcMode::ALL[(i.max(0) as usize).min(CcMode::ALL.len() - 1)]
+/// The further axes of a function. One axis: `-`/`+` step it down/up. Two: `-` cycles the
+/// first, `+` the second.
+pub fn axes(f: Func) -> &'static [Axis] {
+    match f {
+        Func::Note => &[Axis::Octave],
+        Func::Cc | Func::Sys => &[Axis::WriteMode],
+        Func::Rtch => &[Axis::VelRamp, Axis::PitchRamp],
+        Func::On | Func::Vel | Func::Len => &[],
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            CcMode::Lock => "lock",
-            CcMode::Latch => "latch",
-            CcMode::Constant => "constant",
-        }
-    }
-}
-
-pub const OCTAVE_MIN: i16 = -3;
-pub const OCTAVE_MAX: i16 = 3;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Value {
-    Single(i16),
-    Cc { cc: u8, value: i16 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Presets {
-    /// Scale degrees for the Note parameter. (On has no presets: a step key toggles it.)
-    pub pitch: Vec<i16>,
-    pub velocity: Vec<i16>,
-    /// Ticks, 6 per step.
-    pub length: Vec<i16>,
-    pub cc: Vec<(u8, i16)>,
-    /// Hits per step.
-    pub ratchet: Vec<i16>,
-    /// Selected preset per parameter, in `Param::ALL` order.
+    /// Per function in `Func::ALL` order; On has none. Sys presets are percent of the
+    /// controller's range.
+    pub lists: Vec<Vec<Val>>,
     pub selected: Vec<usize>,
-    /// Value per additional dimension, in `Dim::ALL` order.
-    pub dims: Vec<i16>,
+    /// Per axis in `Axis::ALL` order.
+    pub axes: Vec<i16>,
 }
 
 impl Default for Presets {
     fn default() -> Self {
+        let v = |xs: &[i16]| xs.iter().map(|x| Val::of(*x)).collect::<Vec<_>>();
         Presets {
-            pitch: vec![1, 3, 5],
-            velocity: vec![100, 127, 80, 50],
-            length: vec![3, 1, 6, 12, 24],
-            cc: vec![(74, 0), (74, 64), (74, 127)],
-            ratchet: vec![1, 2, 3, 4, 6, 8],
-            selected: vec![0; Param::ALL.len()],
-            dims: vec![0; Dim::ALL.len()],
+            lists: vec![
+                Vec::new(),
+                v(&[1, 2, 3, 4, 5]),
+                v(&[40, 64, 90, 110, 127]),
+                v(&[3, 6, 12, 24]),
+                v(&[0, 32, 64, 96, 127]),
+                v(&[2, 3, 4, 6, 8]),
+                v(&[0, 25, 50, 75, 100]),
+            ],
+            selected: vec![0; Func::ALL.len()],
+            axes: vec![0; Axis::ALL.len()],
         }
     }
 }
 
 impl Presets {
-    /// Files from other versions may have fewer parameters or dimensions.
-    pub fn normalise(&mut self) {
-        // Files from before the Note parameter had 8 parameters, with Drum fifth.
-        if self.selected.len() == 8 {
-            self.selected.remove(4);
-        }
-        self.selected.resize(Param::ALL.len(), 0);
-        self.dims.resize(Dim::ALL.len(), 0);
-        for d in Dim::ALL {
-            let (lo, hi) = d.range();
-            self.dims[d.index()] = self.dims[d.index()].clamp(lo, hi);
+    pub fn list(&self, f: Func) -> &[Val] {
+        self.lists.get(f.index()).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn selected(&self, f: Func) -> usize {
+        self.selected.get(f.index()).copied().unwrap_or(0)
+    }
+
+    pub fn current(&self, f: Func) -> Option<Val> {
+        self.list(f).get(self.selected(f)).copied()
+    }
+
+    pub fn axis(&self, a: Axis) -> i16 {
+        self.axes.get(a.index()).copied().unwrap_or(0)
+    }
+
+    /// Moves the selection on in a list of `n` choices (drum sounds count instead of presets).
+    pub fn cycle(&mut self, f: Func, n: usize) {
+        if let Some(s) = self.selected.get_mut(f.index()) {
+            *s = if n == 0 { 0 } else { (*s + 1) % n };
         }
     }
 
-    pub fn dim(&self, d: Dim) -> i16 {
-        self.dims.get(d.index()).copied().unwrap_or(0)
+    pub fn select(&mut self, f: Func, i: usize) {
+        if let Some(s) = self.selected.get_mut(f.index()) {
+            *s = i;
+        }
     }
 
-    /// Home (`end` false) or End on a parameter, by its number of dimensions.
-    /// Returns false when the parameter has none.
-    pub fn dim_key(&mut self, p: Param, end: bool) -> bool {
-        let (d, cycle) = match p.dims() {
-            [d] => (*d, false),
-            [a, b] => (if end { *b } else { *a }, true),
+    /// `-` (up false) or `+` on a function. Returns false when it has no further axes.
+    pub fn axis_key(&mut self, f: Func, up: bool) -> bool {
+        let (a, cycle) = match axes(f) {
+            [a] => (*a, false),
+            [a, b] => (if up { *b } else { *a }, true),
             _ => return false,
         };
-        let (lo, hi) = d.range();
-        let v = self.dim(d);
-        self.dims[d.index()] = if cycle {
+        let (lo, hi) = a.range();
+        let v = self.axis(a);
+        let new = if cycle {
             if v >= hi { lo } else { v + 1 }
         } else {
-            (v + if end { 1 } else { -1 }).clamp(lo, hi)
+            (v + if up { 1 } else { -1 }).clamp(lo, hi)
         };
+        if let Some(x) = self.axes.get_mut(a.index()) {
+            *x = new;
+        }
         true
     }
 
-    pub fn len(&self, p: Param) -> usize {
-        match p {
-            Param::On | Param::Event => 0,
-            Param::Ratchet => self.ratchet.len(),
-            Param::Note => self.pitch.len(),
-            Param::Velocity => self.velocity.len(),
-            Param::Length => self.length.len(),
-            Param::Cc => self.cc.len(),
+    /// Adds a preset after the selected one and selects it.
+    pub fn add(&mut self, f: Func, v: Val) {
+        let at = (self.selected(f) + 1).min(self.list(f).len());
+        if let Some(l) = self.lists.get_mut(f.index()) {
+            l.insert(at, v);
+            self.select(f, at);
         }
     }
 
-    pub fn get(&self, p: Param, i: usize) -> Option<Value> {
-        let single = |v: &Vec<i16>| v.get(i).map(|x| Value::Single(*x));
-        match p {
-            Param::On | Param::Event => None,
-            Param::Ratchet => single(&self.ratchet),
-            Param::Note => single(&self.pitch),
-            Param::Velocity => single(&self.velocity),
-            Param::Length => single(&self.length),
-            Param::Cc => self.cc.get(i).map(|(cc, value)| Value::Cc { cc: *cc, value: *value }),
+    pub fn replace_selected(&mut self, f: Func, v: Val) {
+        let i = self.selected(f);
+        if let Some(x) = self.lists.get_mut(f.index()).and_then(|l| l.get_mut(i)) {
+            *x = v;
         }
     }
 
-    /// The selected preset of a parameter, if its list is not empty.
-    pub fn current(&self, p: Param) -> Option<Value> {
-        self.get(p, self.selected[p.index()])
-    }
-
-    /// Moves the selection on in a list of `n` choices.
-    pub fn cycle(&mut self, p: Param, n: usize) {
-        let s = &mut self.selected[p.index()];
-        *s = if n == 0 { 0 } else { (*s + 1) % n };
-    }
-
-    /// Stores a new preset and selects it.
-    pub fn add(&mut self, p: Param, v: Value) {
-        match (p, v) {
-            (Param::Cc, Value::Cc { cc, value }) => self.cc.push((cc, value)),
-            (_, Value::Single(x)) => match p {
-                Param::On | Param::Event => return,
-                Param::Ratchet => self.ratchet.push(x),
-                Param::Note => self.pitch.push(x),
-                Param::Velocity => self.velocity.push(x),
-                Param::Length => self.length.push(x),
-                Param::Cc => return,
-            },
-            _ => return,
-        }
-        self.selected[p.index()] = self.len(p) - 1;
-    }
-
-    /// Deletes the selected preset; the selection moves to its neighbour.
-    pub fn remove_selected(&mut self, p: Param) {
-        let i = self.selected[p.index()];
-        if i >= self.len(p) {
-            return;
-        }
-        match p {
-            Param::On | Param::Event => return,
-            Param::Ratchet => drop(self.ratchet.remove(i)),
-            Param::Note => drop(self.pitch.remove(i)),
-            Param::Velocity => drop(self.velocity.remove(i)),
-            Param::Length => drop(self.length.remove(i)),
-            Param::Cc => drop(self.cc.remove(i)),
-        }
-        self.selected[p.index()] = i.min(self.len(p).saturating_sub(1));
-    }
-
-    /// Short text for one preset, as shown in drawers and the selection line.
-    pub fn label(&self, p: Param, i: usize) -> String {
-        match self.get(p, i) {
-            None => "-".into(),
-            Some(v) => value_label(p, v),
-        }
-    }
-}
-
-pub fn value_label(p: Param, v: Value) -> String {
-    match (p, v) {
-        (Param::On, Value::Single(x)) => if x != 0 { "on" } else { "off" }.into(),
-        (Param::Ratchet, Value::Single(x)) => format!("x{x}"),
-        (_, Value::Single(x)) => x.to_string(),
-        (_, Value::Cc { cc, value }) => format!("{cc}:{value}"),
-    }
-}
-
-/// Parses a typed value for a parameter. `degrees` is the size of the home scale.
-pub fn parse(p: Param, text: &str, degrees: usize) -> Result<Value, String> {
-    let t = text.trim().to_lowercase();
-    let num = |lo: i16, hi: i16| -> Result<Value, String> {
-        match t.parse::<i16>() {
-            Ok(x) if (lo..=hi).contains(&x) => Ok(Value::Single(x)),
-            _ => Err(format!("enter {lo}..{hi}")),
-        }
-    };
-    match p {
-        Param::On => Err("On has no values: step keys toggle".into()),
-        Param::Event => Err("events come from the loop's modulators".into()),
-        Param::Ratchet => num(1, MAX_HITS),
-        Param::Note => num(1, degrees as i16).map_err(|_| format!("home scale has degrees 1..{degrees}")),
-        Param::Velocity => num(1, 127),
-        Param::Length => num(1, MAX_GATE_TICKS),
-        Param::Cc => {
-            let mut it = t.split_whitespace();
-            let (Some(a), Some(b), None) = (it.next(), it.next(), it.next()) else {
-                return Err("enter \"cc value\", e.g. 74 100".into());
-            };
-            match (a.parse::<u8>(), b.parse::<i16>()) {
-                (Ok(cc), Ok(value)) if cc <= 127 && (0..=127).contains(&value) => Ok(Value::Cc { cc, value }),
-                _ => Err("cc 0..127, value 0..127".into()),
+    pub fn remove_selected(&mut self, f: Func) {
+        let i = self.selected(f);
+        if let Some(l) = self.lists.get_mut(f.index())
+            && i < l.len() {
+                l.remove(i);
+                let n = l.len();
+                self.select(f, i.min(n.saturating_sub(1)));
             }
+    }
+
+    /// The write mode axis as a cell mode, or None for "constant" (sets the lane default).
+    pub fn write_mode(&self) -> Option<Mode> {
+        match self.axis(Axis::WriteMode) {
+            0 => Some(Mode::Lock),
+            1 => Some(Mode::Latch),
+            _ => None,
         }
+    }
+}
+
+/// Preset text for drawers and the selection line.
+pub fn preset_text(f: Func, v: &Val) -> String {
+    match (f, v.form) {
+        (Func::Rtch, Form::Abs) => format!("x{}", v.a),
+        (Func::Len, Form::Abs) => match v.a {
+            3 => "1/2".into(),
+            x if x % 6 == 0 => format!("{}st", x / 6),
+            x => format!("{x}t"),
+        },
+        (Func::Sys, Form::Abs) => format!("{}%", v.a),
+        _ => v.text(),
     }
 }

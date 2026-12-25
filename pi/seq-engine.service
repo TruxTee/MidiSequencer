@@ -3,7 +3,8 @@ Description=Sequencer engine
 # Ports come and go at runtime and the engine reconnects, so rtpmidid is wanted, not required.
 Wants=rtpmidid.service
 After=rtpmidid.service
-# Engine, configs and state live on the data partition; the root filesystem is read-only.
+# Engine, configs, projects and the library live on the data partition; the root filesystem
+# is read-only.
 RequiresMountsFor=/data
 
 [Service]
@@ -11,7 +12,7 @@ User=flo
 WorkingDirectory=/data/seq/engine
 # The screen goes to the console on tty1 (getty is masked there) and the first keyboard is
 # read directly; the tty group lets the engine write to tty1.
-ExecStart=/data/seq/engine/seq-engine --state /data/seq/state.json --routing /data/seq/engine/routing.json --profile /data/seq/profiles/pcr32.json --tty /dev/tty1 --keyboard auto
+ExecStart=/data/seq/engine/seq-engine --data /data/seq --profile /data/seq/profiles/pcr32.json --tty /dev/tty1 --keyboard auto
 SupplementaryGroups=tty
 # Real-time scheduling: on the single-core Zero the engine then wakes on time even while
 # other processes run. Threads it starts inherit the policy. The kernel's RT throttle still

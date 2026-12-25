@@ -1,8 +1,7 @@
-//! MIDI byte encoding (pure) and routing of instruments to output ports.
+//! MIDI byte encoding (pure) and the output ports of the rig's instruments.
 
 use crate::model::Instrument;
 use crate::sequencer::Event;
-use serde::Deserialize;
 
 /// Encodes an event for one MIDI channel (1..=16, clamped). Returns the bytes and their count.
 pub fn encode(e: Event, channel: u8) -> ([u8; 3], usize) {
@@ -11,6 +10,7 @@ pub fn encode(e: Event, channel: u8) -> ([u8; 3], usize) {
         Event::NoteOn { note, velocity, .. } => ([0x90 | ch, note & 0x7F, velocity & 0x7F], 3),
         Event::NoteOff { note, .. } => ([0x80 | ch, note & 0x7F, 0], 3),
         Event::Cc { cc, value, .. } => ([0xB0 | ch, cc & 0x7F, value & 0x7F], 3),
+        Event::Bend { value, .. } => ([0xE0 | ch, (value & 0x7F) as u8, ((value >> 7) & 0x7F) as u8], 3),
         Event::Clock => ([0xF8, 0, 0], 1),
         Event::Start => ([0xFA, 0, 0], 1),
         Event::Continue => ([0xFB, 0, 0], 1),
@@ -18,21 +18,9 @@ pub fn encode(e: Event, channel: u8) -> ([u8; 3], usize) {
     }
 }
 
-/// The routing file: the default rig for projects that have none yet.
-#[derive(Clone, Debug, Deserialize)]
-pub struct Routing {
-    pub instruments: Vec<Instrument>,
-}
-
-impl Routing {
-    pub fn names(&self) -> Vec<String> {
-        self.instruments.iter().map(|i| i.name.clone()).collect()
-    }
-}
-
 pub struct Outputs {
     conns: Vec<midir::MidiOutputConnection>,
-    /// Connection and channel per instrument, in routing order.
+    /// Connection and channel per instrument, in rig order.
     instruments: Vec<Option<(usize, u8)>>,
 }
 
@@ -87,7 +75,7 @@ impl Outputs {
 
     pub fn send(&mut self, e: Event) {
         match e {
-            Event::NoteOn { inst, .. } | Event::NoteOff { inst, .. } | Event::Cc { inst, .. } => {
+            Event::NoteOn { inst, .. } | Event::NoteOff { inst, .. } | Event::Cc { inst, .. } | Event::Bend { inst, .. } => {
                 if let Some(Some((i, ch))) = self.instruments.get(inst as usize) {
                     let (b, n) = encode(e, *ch);
                     let _ = self.conns[*i].send(&b[..n]);

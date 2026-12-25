@@ -1,5 +1,5 @@
 use seq_engine::control::Profile;
-use seq_engine::midi::Routing;
+use seq_engine::model::Instrument;
 use seq_engine::ports::{resolve, stable_name, wiring};
 
 fn names(v: &[&str]) -> Vec<String> {
@@ -10,8 +10,9 @@ fn profile() -> Profile {
     serde_json::from_slice(&std::fs::read("../profiles/pcr32.json").unwrap()).unwrap()
 }
 
-fn routing() -> Routing {
-    serde_json::from_slice(&std::fs::read("routing.json").unwrap()).unwrap()
+/// A rig of four instruments on the laptop, channels 1 to 4.
+fn rig() -> Vec<Instrument> {
+    (1..=4).map(|c| Instrument::new(&format!("track{c}"), "Laptop", c)).collect()
 }
 
 #[test]
@@ -32,33 +33,33 @@ fn resolve_takes_the_newest_of_several_matches() {
 
 #[test]
 fn wiring_follows_ports_going_and_coming_back() {
-    let (p, r) = (profile(), routing());
+    let (p, r) = (profile(), rig());
     let ins = names(&["rtpmidid:PCR32 128:2"]);
     let outs = names(&["rtpmidid:Laptop 128:0", "rtpmidid:PCR32 128:2"]);
-    let up = wiring(&ins, &outs, &p, &r.instruments);
+    let up = wiring(&ins, &outs, &p, &r);
     assert_eq!(up.controller_in.as_deref(), Some("rtpmidid:PCR32 128:2"));
     assert_eq!(up.feedback.as_deref(), Some("rtpmidid:PCR32 128:2"));
     assert!(up.outputs.iter().all(|o| o.as_deref() == Some("rtpmidid:Laptop 128:0")));
 
     // Phone drops: controller gone, instruments untouched.
-    let down = wiring(&[], &names(&["rtpmidid:Laptop 128:0"]), &p, &r.instruments);
+    let down = wiring(&[], &names(&["rtpmidid:Laptop 128:0"]), &p, &r);
     assert_eq!(down.controller_in, None);
     assert_eq!(down.feedback, None);
     assert_eq!(down.outputs, up.outputs);
 
     // Phone back under the same name: same wiring as before, which differs from `down`.
-    let back = wiring(&ins, &outs, &p, &r.instruments);
+    let back = wiring(&ins, &outs, &p, &r);
     assert_eq!(back, up);
     assert_ne!(back, down);
 }
 
 #[test]
 fn a_changed_channel_changes_the_wiring() {
-    let (p, mut r) = (profile(), routing());
+    let (p, mut r) = (profile(), rig());
     let outs = names(&["rtpmidid:Laptop 128:0"]);
-    let before = wiring(&[], &outs, &p, &r.instruments);
-    r.instruments[0].channel = 10;
-    let after = wiring(&[], &outs, &p, &r.instruments);
+    let before = wiring(&[], &outs, &p, &r);
+    r[0].channel = 10;
+    let after = wiring(&[], &outs, &p, &r);
     assert_eq!(before.outputs, after.outputs);
     assert_ne!(before, after);
     assert_eq!(after.channels[0], 10);
