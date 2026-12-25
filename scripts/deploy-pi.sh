@@ -54,8 +54,6 @@ scp -q "$BIN" "$ROOT/profiles/"*.json \
     sudo systemctl daemon-reload
     sudo systemctl enable -q rtpmidid seq-engine
     sudo systemctl stop getty@tty1
-    # getty left tty1 private; the engine writes to it through the tty group.
-    sudo chmod 620 /dev/tty1
     sudo systemctl restart console-setup
   fi
   sudo systemctl restart rtpmidid seq-engine

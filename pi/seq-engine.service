@@ -12,6 +12,8 @@ User=flo
 WorkingDirectory=/data/seq/engine
 # The screen goes to the console on tty1 (getty is masked there) and the first keyboard is
 # read directly; the tty group lets the engine write to tty1.
+# A masked getty leaves tty1 private (root only) at every boot; "+" runs this as root.
+ExecStartPre=+/bin/chmod 620 /dev/tty1
 ExecStart=/data/seq/engine/seq-engine --data /data/seq --profile /data/seq/profiles/pcr32.json --tty /dev/tty1 --keyboard auto
 SupplementaryGroups=tty
 # Real-time scheduling: on the single-core Zero the engine then wakes on time even while
