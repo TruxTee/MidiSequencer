@@ -252,3 +252,28 @@ fn overlays_dim_what_is_left_visible() {
     // The header row stays outside the overlay and is dimmed.
     assert_eq!(sc.cell(0, 0).fg, seq_engine::screen::BLACK | seq_engine::screen::BRIGHT);
 }
+
+#[test]
+fn f_key_labels_sit_at_fixed_slots() {
+    let mut t = T::new("fkeys");
+    t.press(keys::CIRCUMFLEX);
+    t.typ("f");
+    t.press(keys::ENTER);
+    let foot = t.screen()[H - 1].clone();
+    let slot = |s: &str, n: usize| s.chars().skip((n - 1) * 7).take(7).collect::<String>();
+    assert_eq!(slot(&foot, 2), " 2     ", "no step functions outside the editors");
+    assert_eq!(slot(&foot, 12), "12props");
+    to_new_pattern_from_project(&mut t);
+    t.press(keys::CIRCUMFLEX);
+    t.press(keys::ENTER);
+    let foot = t.screen()[H - 1].clone();
+    assert_eq!(slot(&foot, 1), " 1On   ");
+    assert_eq!(slot(&foot, 6), " 6Rtch ");
+    assert_eq!(slot(&foot, 8), " 8     ");
+    assert_eq!(slot(&foot, 12), "12props");
+}
+
+/// From the project screen: song1, chain1, a new pattern.
+fn to_new_pattern_from_project(t: &mut T) {
+    t.keys(&[keys::ENTER, keys::ENTER, keys::CIRCUMFLEX, keys::UP, keys::UP, keys::ENTER]);
+}

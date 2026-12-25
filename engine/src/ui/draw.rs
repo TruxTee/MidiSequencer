@@ -14,6 +14,9 @@ pub const BODY: usize = INFO - TOP - 2;
 /// The right slice: 24 of the 84 columns.
 pub const SLICE: usize = 24;
 pub const LEFT_W: usize = W - SLICE;
+/// The F-key row: one slot of FKEY_SLOT columns per key, F1 at the left edge.
+pub const FKEYS: usize = 12;
+pub const FKEY_SLOT: usize = W / FKEYS;
 
 pub const FG: u8 = WHITE;
 pub const DIM: u8 = BLACK | BRIGHT;
@@ -85,14 +88,7 @@ impl App {
 
     pub(super) fn footer(&self, sc: &mut Screen) {
         sc.text(0, INFO, &fit(&self.msg, W), YELLOW | BRIGHT, BLACK);
-        let keys = if self.stepping() || matches!(self.view(), View::Loop(..) | View::Group(..)) {
-            self.fkey_bar()
-        } else if self.open {
-            "F12 props".to_string()
-        } else {
-            String::new()
-        };
-        sc.text(0, FOOT, &fit(&keys, W), FG, BLACK);
+        self.fkey_bar(sc);
     }
 
     /// Darkens everything drawn so far: the backdrop of an overlay.
@@ -140,15 +136,22 @@ impl App {
         (1, TOP + 1)
     }
 
-    pub(super) fn fkey_bar(&self) -> String {
-        let p = &self.project.presets;
-        let mut s = String::new();
-        for (i, f) in Func::ALL.iter().enumerate() {
-            let cur = p.current(*f).map(|v| crate::presets::preset_text(*f, &v)).unwrap_or_default();
-            let mark = if *f == self.func { "*" } else { " " };
-            s.push_str(&format!("F{}{mark}{} {cur}  ", i + 1, f.label()));
+    /// The F-key row: twelve fixed slots, each its key number then its label, so a label
+    /// always sits above its key. F1..F7 program steps in the editors; F12 is properties.
+    pub(super) fn fkey_bar(&self, sc: &mut Screen) {
+        let editor = matches!(self.view(), View::Loop(..) | View::Group(..));
+        for n in 1..=FKEYS {
+            let x = (n - 1) * FKEY_SLOT;
+            let func = Func::ALL.get(n - 1).filter(|_| editor);
+            let label = match (n, func) {
+                (12, _) if self.open => "props",
+                (_, Some(f)) => f.label(),
+                _ => "",
+            };
+            let on = func == Some(&self.func);
+            sc.text(x, FOOT, &format!("{n:>2}"), FG, BLACK);
+            let (fg, bg) = if on { (BLACK, YELLOW) } else if label.is_empty() { (FG, BLACK) } else { (HI_FG, HI_BG) };
+            sc.text(x + 2, FOOT, &fit(label, FKEY_SLOT - 2), fg, bg);
         }
-        s.push_str("F12 props");
-        s
     }
 }
