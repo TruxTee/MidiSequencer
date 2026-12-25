@@ -367,7 +367,7 @@ impl App {
             }
             Key::Enter if c.pane == 1 => self.overlays.push(Overlay::matrix(false, id)),
             Key::Add if c.pane == 0 => {
-                let items = ["new loop", "new group", "library"];
+                let items = ["new loop", "new group", "library", "copy"];
                 self.overlays.push(Overlay::choice("add", &items, Then::PatternAdd(id, row)));
             }
             Key::Enter => self.pattern_enter(id, row, c.col),
@@ -474,10 +474,14 @@ impl App {
         }
     }
 
-    /// Adds a new loop, group or library pick after the pattern row `row`.
+    /// Adds a new loop, group, library pick or copy after the pattern row `row`.
     pub(super) fn pattern_add(&mut self, id: Id, row: PRow, what: usize) {
         if what == 2 {
             self.overlays.push(Overlay::library(&[Shelf::Loop, Shelf::Group], Place::Item(id, row)));
+            return;
+        }
+        if what == 3 {
+            self.pattern_copy(id, row);
             return;
         }
         let inst = self.project.rig.first().cloned();
@@ -531,6 +535,73 @@ impl App {
                     View::Group(id, at)
                 }
             }
+        };
+        self.edited();
+        self.push(view);
+        self.level_mut().cur.col = 1;
+    }
+
+    /// A copy of the loop, voice or group on `row`, auto-renamed, below the original; it opens
+    /// in its editor. Mute and solo are not copied.
+    fn pattern_copy(&mut self, id: Id, row: PRow) {
+        let Some(p) = self.project.patterns.get_mut(id) else { return };
+        let mut names: Vec<String> = p.voices().map(|(_, l, _)| l.name.clone()).collect();
+        names.extend(p.items.iter().filter_map(|it| if let Item::Group(g) = it { Some(g.name.clone()) } else { None }));
+        let mut fresh = |base: &str| {
+            let mut n = base.to_string();
+            for _ in 0..1000 {
+                if !names.contains(&n) {
+                    break;
+                }
+                n = next_name(&n);
+            }
+            names.push(n.clone());
+            n
+        };
+        let quiet = |mut l: Loop, name: String| {
+            l.name = name;
+            l.mute = false;
+            l.solo = false;
+            l
+        };
+        let adds = match row {
+            PRow::Item(i) => p.group(i).map_or(1, |g| g.voices.len()),
+            _ => 1,
+        };
+        if p.voice_count() + adds > MAX_LOOPS {
+            self.say(format!("a pattern holds at most {MAX_LOOPS} loops"));
+            return;
+        }
+        let view = match row {
+            PRow::Origin => {
+                self.say("nothing to copy here: pick a loop or group");
+                return;
+            }
+            PRow::Voice(i, v) => {
+                let Some(g) = p.group_mut(i) else { return };
+                let Some(l) = g.voices.get(v).cloned() else { return };
+                let name = fresh(&l.name);
+                g.voices.insert(v + 1, quiet(l, name));
+                View::Loop(id, LoopRef { item: i, voice: Some(v + 1) })
+            }
+            PRow::Item(i) => match p.items[i].clone() {
+                Item::Loop(l) => {
+                    let name = fresh(&l.name);
+                    p.items.insert(i + 1, Item::Loop(quiet(l, name)));
+                    View::Loop(id, LoopRef { item: i + 1, voice: None })
+                }
+                Item::Group(mut g) => {
+                    g.name = fresh(&g.name);
+                    g.mute = false;
+                    g.solo = false;
+                    g.voices = g.voices.into_iter().map(|v| {
+                        let name = fresh(&v.name);
+                        quiet(v, name)
+                    }).collect();
+                    p.items.insert(i + 1, Item::Group(g));
+                    View::Group(id, i + 1)
+                }
+            },
         };
         self.edited();
         self.push(view);

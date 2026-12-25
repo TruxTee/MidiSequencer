@@ -34,10 +34,10 @@ BIN=target/arm-unknown-linux-gnueabihf/release/seq-engine
 # read-only. Files are uploaded next to their targets and renamed into place, so a power cut
 # mid-deploy leaves each file old or new, never half written.
 D=/data/seq
-"${SSH[@]}" "mkdir -p $D/engine $D/profiles $D/incoming"
+"${SSH[@]}" "mkdir -p $D/engine $D/profiles $D/fonts $D/incoming"
 scp -q "$BIN" "$ROOT/profiles/"*.json \
   "$ROOT/pi/rtpmidid.ini" "$ROOT/pi/rtpmidid.service" "$ROOT/pi/seq-engine.service" \
-  "$ROOT/pi/console-setup" "$ROOT/pi/root-install.sh" "$PI:$D/incoming/"
+  "$ROOT/pi/console-setup" "$ROOT/pi/root-install.sh" "$ROOT/pi/seq-terminus24x12.psf.gz" "$PI:$D/incoming/"
 "${SSH[@]}" "set -e
   cd $D/incoming
   chmod +x seq-engine
@@ -45,6 +45,7 @@ scp -q "$BIN" "$ROOT/profiles/"*.json \
   if [ -f ../engine/seq-engine ]; then ln -f ../engine/seq-engine ../engine/seq-engine.prev; fi
   mv seq-engine ../engine/
   mv rtpmidid.ini ../
+  mv seq-terminus24x12.psf.gz ../fonts/
   for p in *.json; do mv \"\$p\" ../profiles/; done
   sync
   # Units, console font and the getty mask sit on the root filesystem: see root-install.sh.

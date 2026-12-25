@@ -406,3 +406,35 @@ fn a_cc_lane_sends_its_controller_once_for_midi_learn() {
     assert_eq!(t.events, vec![(0, Event::Cc { inst: 0, cc: 74, value: 64 })]);
     assert!(t.shows("sent CC 74 = 64 to synth ch 1"));
 }
+
+#[test]
+fn the_collapsed_loop_shows_velocity_as_bars() {
+    let mut t = T::new("shades");
+    let p = to_new_pattern(&mut t);
+    t.keys(&[keys::CIRCUMFLEX, keys::ENTER]);
+    t.keys(&[keys::F1, keys::DIGIT_1, keys::DIGIT_1 + 1, keys::DIGIT_1 + 2]);
+    let l = t.app.project.patterns.get_mut(p).unwrap().get_mut(LoopRef { item: 0, voice: None }).unwrap();
+    l.lanes[1].set(1, Some(Val::of(70)));
+    l.lanes[1].set(2, Some(Val::of(10)));
+    t.press(keys::TAB);
+    assert!(t.shows(" ▇  ▅  ▁  - "), "velocity 100, 70, 10, then an off step");
+}
+
+#[test]
+fn copy_in_the_pattern_add_menu_duplicates_the_highlighted_loop() {
+    let mut t = T::new("copy");
+    let p = to_new_pattern(&mut t);
+    t.keys(&[keys::CIRCUMFLEX, keys::ENTER]);
+    t.keys(&[keys::F1, keys::DIGIT_1 + 2]);
+    t.app.project.patterns.get_mut(p).unwrap().get_mut(LoopRef { item: 0, voice: None }).unwrap().mute = true;
+    t.press(keys::ESC); // the pattern screen, cursor on loop1
+    t.press(keys::CIRCUMFLEX);
+    assert!(t.shows("copy"));
+    t.keys(&[keys::DOWN, keys::DOWN, keys::DOWN, keys::ENTER]);
+    let copy = LoopRef { item: 1, voice: None };
+    assert_eq!(t.app.view(), View::Loop(p, copy), "the copy opens in its editor");
+    let l = t.app.project.patterns.get(p).unwrap().get(copy).unwrap();
+    assert_eq!(l.name, "loop2");
+    assert!(l.lanes[0].gate(2), "the steps come along");
+    assert!(!l.mute, "mute stays with the original");
+}

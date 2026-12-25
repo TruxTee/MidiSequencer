@@ -33,12 +33,13 @@ pub const OV_H: usize = INFO - OV_Y - 1;
 /// Lines inside an overlay frame.
 pub const OV_BODY: usize = OV_H - 2;
 
-/// Velocity signs, four levels; ASCII where the screen font lacks the shade blocks.
+/// Velocity signs, eight bar heights like a level meter; ASCII where the screen font lacks
+/// the bars.
 pub fn vel_sign(v: i32) -> char {
-    const BLOCKS: [char; 4] = ['░', '▒', '▓', '█'];
-    const ASCII: [char; 4] = ['.', 'o', 'O', '@'];
-    let signs = if BLOCKS.iter().all(|c| shown(*c)) { BLOCKS } else { ASCII };
-    signs[((v.clamp(1, 127) - 1) / 32) as usize]
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    const ASCII: [char; 8] = ['_', '.', ',', '-', '=', 'o', 'O', '@'];
+    let signs = if BARS.iter().all(|c| shown(*c)) { BARS } else { ASCII };
+    signs[((v.clamp(1, 127) - 1) / 16) as usize]
 }
 
 /// Cut or pad to exactly `w` characters.

@@ -1,6 +1,6 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 2.79
+**Version:** 2.81
 **Stage:** Build, opened 2026-12-25 (owner: "full build. discussion finished, start building"): Milestone 8, the big rewrite with the full architecture (section 6f); scope approved 2026-12-25, built and deployed 2026-12-25, owner checks pending. Earlier: discussion 2026-12-13 to 2026-12-25 (interface rework, coding rules). Earlier: build 2026-12-13 (Milestone 7: chain timelines, song grid, import folders; built and deployed 2026-12-13, owner checks pending). Earlier: build 2026-12-13 (Milestone 6: hidden IDs, Euclidean editing, adding by browsing; built and deployed 2026-12-13, owner checks pending). Earlier: discussion 2026-12-13, build 2026-12-11 (Milestone 5: inbox items of 2026-12-11 and chain swing, cue marker, key map cleanup, free grid cursor; built and deployed 2026-12-11, owner checks pending). Earlier: discussion 2026-12-11, build 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules, then Notes, loop markers, feedback fix), discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
@@ -1470,6 +1470,17 @@ Rest of the agreed scope, built 2026-12-25 (owner: "build whats left"). Choices 
   and channel, playing or not; the info line confirms ("sent CC 74 = 64 to bass ch 2"). For
   synths that learn only from a change: change the default and send again.
 
+- Velocity signs (owner, 2026-12-25): eight bar heights `▁ ▂ ▃ ▄ ▅ ▆ ▇ █`, like a level
+  meter, one per 16 velocity values (ASCII fallback `_ . , - = o O @`). Terminus lacks them
+  (and `▓`), so pi/make-font.py builds a copy with the bars (lowest 1..7 eighths lit) and `▓`
+  (seq-terminus24x12.psf.gz in /data/seq/fonts); the engine unit loads it on tty1 (allowed
+  to fail). The laptop remote shows them with its own font. Found: the Pi had no display attached at boot, so tty1
+  is a dummy console without a framebuffer; the patched font is untested on a real panel.
+
+- Copy loops (owner, 2026-12-25): the pattern screen's `^` menu has "copy": the highlighted
+  loop, voice or group is copied below it, auto-renamed (loop1 -> loop2; a group's voices
+  too), and opens in its editor. Mute and solo are not copied.
+
 Not built, needs design first: undo; the controller buttons other than the encoders,
 start/stop, footswitch 1 and tempo; the user script interpreter (later, as planned).
 
@@ -1499,6 +1510,8 @@ then removed from this list.
   Log timestamps from the first seconds after boot are wrong. Harmless for the music.
 
 ## Changelog
+- 2.81 (2026-12-25): Velocity as eight bar heights; "copy" for loops, voices and groups in the pattern add menu.
+- 2.80 (2026-12-25): Velocity shades `░ ▒ ▓ █` on screen; patched console font with the dark shade.
 - 2.79 (2026-12-25): CC lane settings: "send for learn" sends the controller once for MIDI learn.
 - 2.78 (2026-12-25): Rest of the agreed scope built (feedback refusal on write, remix reverse, mono bend tuning, import folders, playhead arrows, group moves, demo project); not-built list reduced to undesigned items.
 - 2.77 (2026-12-25): 6f follow-ups: tty1 permission in the unit, fixed F-key slots, test rig, drum maps on F2; not-built list.

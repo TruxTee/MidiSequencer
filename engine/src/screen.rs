@@ -1,6 +1,6 @@
 //! A fixed text grid in 16 colours, sent as ANSI escape codes. Only cells that changed since
 //! the last frame are sent. ASCII plus the declared `EXTRA` characters, all of which the Pi's
-//! console font (Uni2 Terminus) has.
+//! console font (Uni2 Terminus plus the dark shade, pi/make-font.py) has.
 
 /// The panel: 1024 x 768 in 12 x 24 cells is 85 x 32. The first column stays blank as a
 /// margin; the UI draws on the W columns right of it.
@@ -10,8 +10,8 @@ pub const W: usize = COLS - MARGIN;
 pub const H: usize = 32;
 
 /// Characters beyond ASCII the screen may show: frames, blocks, arrows, symbols, accents.
-/// Checked against the Pi console font's glyph table on 2026-12-11.
-pub const EXTRA: &str = "─│┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬█░▒■←↑→↓↔↕▲▼•·°±×÷√∞≈≠≤≥…äöüßéèñ";
+/// Checked against the Pi console font's glyph table on 2026-12-25.
+pub const EXTRA: &str = "─│┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬▁▂▃▄▅▆▇█░▒▓■←↑→↓↔↕▲▼•·°±×÷√∞≈≠≤≥…äöüßéèñ";
 
 pub fn shown(ch: char) -> bool {
     (ch.is_ascii() && !ch.is_ascii_control()) || EXTRA.contains(ch)
