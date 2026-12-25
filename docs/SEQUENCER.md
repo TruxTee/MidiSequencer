@@ -1,6 +1,6 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 2.72
+**Version:** 2.73
 **Stage:** Discussion, from 2026-12-13. Next milestone: workflow and UI focus, big (owner, 2026-12-13). Agenda (owner, 2026-12-18): 1. complete interface rework; 2. professional code design for the whole system, inspired by NASA coding rules. Earlier: build 2026-12-13 (Milestone 7: chain timelines, song grid, import folders; built and deployed 2026-12-13, owner checks pending). Earlier: build 2026-12-13 (Milestone 6: hidden IDs, Euclidean editing, adding by browsing; built and deployed 2026-12-13, owner checks pending). Earlier: discussion 2026-12-13, build 2026-12-11 (Milestone 5: inbox items of 2026-12-11 and chain swing, cue marker, key map cleanup, free grid cursor; built and deployed 2026-12-11, owner checks pending). Earlier: discussion 2026-12-11, build 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules, then Notes, loop markers, feedback fix), discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
@@ -812,6 +812,26 @@ Consequence: the core must make new ideas cheap to try. Extensibility is a first
 
 - **No backward compatibility in early development** (owner, 2026-12-25): older state files,
   library files and test data need not load. No conversion code; old state can be dropped.
+- **Coding rules** (owner, 2026-12-25), inspired by Holzmann's "Power of Ten" (NASA JPL, 2006).
+  Guidance, not law. They apply to our own code; libraries (midir, serde) are outside them.
+  - No recursion; tree walks (library copies, matrix feedback check) run iteratively with a
+    depth limit.
+  - Every loop has a fixed upper bound. Scripts (generators, note effects) run under a
+    bounded budget, so a script can never freeze playback.
+  - No memory allocation in the clock and playback path after start; fixed capacities
+    declared as constants. The interface, editing, loading, saving and library allocate
+    freely.
+  - Functions at most about 60 lines; a few large key or drawing switches may run longer
+    where one piece is clearer.
+  - Assertions check real invariants (state file load, edits); no assertion quota.
+  - Data at the smallest scope.
+  - No ignored errors and no panics in the engine (no `unwrap` or `expect` outside start-up):
+    on stage a wrong value beats silence.
+  - No macro tricks; derive macros (serde) are fine.
+  - Built-in drivers, generators and effects are plain variant lists, no function pointers.
+    The script interpreter is the one dynamic part.
+  - Zero warnings; Clippy with a chosen set of strict lints runs as a gate in the deploy
+    script.
 - **Roles:** Owner directs; Claude writes the code.
 - **Engine language:** Rust (confirmed 2026-11-18).
   - Targets: `arm-unknown-linux-gnueabihf` (Zero W, ARMv6) now, `aarch64-unknown-linux-gnu` (Pi 4/5) later. Same source.
@@ -1346,6 +1366,7 @@ then removed from this list.
   Log timestamps from the first seconds after boot are wrong. Harmless for the music.
 
 ## Changelog
+- 2.73 (2026-12-25): Coding rules inspired by the Power of Ten.
 - 2.72 (2026-12-25): Value form is part of each CC and SC value, presets included; no lane setting.
 - 2.71 (2026-12-25): Step F-keys and built-in presets; safe lane defaults, velocity default at least 1.
 - 2.70 (2026-12-25): Events become trigger SCs in system lanes; the event lane type goes.
