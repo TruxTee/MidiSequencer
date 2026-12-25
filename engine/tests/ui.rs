@@ -271,7 +271,8 @@ fn f_key_labels_sit_at_fixed_slots() {
     t.press(keys::ENTER);
     let foot = t.screen()[H - 1].clone();
     assert_eq!(slot(&foot, 1), " 1On   ");
-    assert_eq!(slot(&foot, 6), " 6Rtch ");
+    assert_eq!(slot(&foot, 5), " 5Rtch ");
+    assert_eq!(slot(&foot, 6), " 6CC   ");
     assert_eq!(slot(&foot, 8), " 8     ");
     assert_eq!(slot(&foot, 12), "12props");
 }
@@ -437,4 +438,93 @@ fn copy_in_the_pattern_add_menu_duplicates_the_highlighted_loop() {
     assert_eq!(l.name, "loop2");
     assert!(l.lanes[0].gate(2), "the steps come along");
     assert!(!l.mute, "mute stays with the original");
+}
+
+#[test]
+fn a_loop_moved_from_drums_to_a_synth_starts_on_degree_one() {
+    let mut drums = Instrument::new("drums", "y", 10);
+    drums.drums = vec![DrumSound { name: "kick".into(), note: 36 }];
+    let mut t = T::with_rig("dest", vec![drums, Instrument::new("synth", "x", 1)]);
+    let p = to_new_pattern(&mut t);
+    t.keys(&[keys::CIRCUMFLEX, keys::ENTER]);
+    let at = LoopRef { item: 0, voice: None };
+    let default = |t: &T| t.app.project.patterns.get(p).unwrap().get(at).unwrap().lanes[0].default;
+    assert_eq!(default(&t), Val::of(36));
+    t.press(keys::F12);
+    t.keys(&[keys::DOWN, keys::ENTER, keys::DOWN, keys::ENTER]); // destination: synth
+    assert_eq!(t.app.project.patterns.get(p).unwrap().get(at).unwrap().instrument, "synth");
+    assert_eq!(default(&t), Val::of(1), "drum note 36 is no degree");
+}
+
+#[test]
+fn empty_cells_show_the_default_dimmed_and_the_step_cursor_keeps_the_text_light() {
+    let mut t = T::new("cells");
+    let _ = to_new_pattern(&mut t);
+    t.keys(&[keys::CIRCUMFLEX, keys::ENTER]);
+    let rows = t.screen();
+    let vel = rows.iter().find(|r| r.contains(" vel ")).expect("vel row");
+    assert!(vel.contains("100100100"), "velocity cells play 100: {vel}");
+    assert!(!vel.contains('·'));
+    let mut sc = Screen::default();
+    t.app.render(0, &mut sc);
+    let cur: Vec<_> = (0..H).flat_map(|y| (0..seq_engine::screen::W).map(move |x| (x, y))).map(|(x, y)| sc.cell(x, y)).filter(|c| c.bg == seq_engine::screen::BLUE).collect();
+    assert!(!cur.is_empty(), "the step cursor is drawn");
+    assert!(cur.iter().all(|c| c.fg != seq_engine::screen::BLACK), "no black text on the cursor");
+}
+
+/// From a fresh loop's editor, the cursor down to the actors panel's header.
+fn to_actors(t: &mut T) {
+    for _ in 0..12 {
+        t.press(keys::DOWN);
+    }
+}
+
+#[test]
+fn the_actors_panel_adds_a_generator_and_return_opens_it() {
+    let mut t = T::new("actors");
+    let p = to_new_pattern(&mut t);
+    t.keys(&[keys::CIRCUMFLEX, keys::ENTER]);
+    assert!(t.shows("─ actors"));
+    let drv = t.screen().into_iter().find(|r| r.contains("in charge")).expect("the loop's own step driver");
+    assert!(drv.contains(" loop ") && drv.contains("step loop"), "{drv}");
+    assert!(!t.shows(" generators"), "the right slice holds only presets");
+    to_actors(&mut t);
+    t.press(keys::CIRCUMFLEX);
+    assert!(t.shows("add actor"));
+    t.keys(&[keys::DOWN, keys::ENTER, keys::ENTER]); // generator, lfo
+    let l = t.app.project.patterns.get(p).unwrap().get(LoopRef { item: 0, voice: None }).unwrap();
+    assert_eq!(l.generators.len(), 1);
+    let row = t.screen().into_iter().find(|r| r.contains("> vel")).expect("the generator's actor line");
+    assert!(row.contains(" loop "), "tagged with its level: {row}");
+    assert!(!t.shows("depth"));
+    t.keys(&[keys::DOWN, keys::DOWN, keys::ENTER]); // below the driver
+    assert!(t.shows("depth"), "Return opens the generator's properties");
+    t.press(keys::ESC);
+    t.press(keys::BACKSPACE);
+    let l = t.app.project.patterns.get(p).unwrap().get(LoopRef { item: 0, voice: None }).unwrap();
+    assert!(l.generators.is_empty(), "Backspace deletes an actor of the editor's level");
+}
+
+#[test]
+fn while_playing_cells_show_what_the_actors_made_of_them_in_cyan() {
+    use seq_engine::screen::{BRIGHT, CYAN, W};
+    let mut t = T::new("played");
+    let _ = to_new_pattern(&mut t);
+    t.keys(&[keys::CIRCUMFLEX, keys::ENTER]);
+    to_actors(&mut t);
+    t.press(keys::CIRCUMFLEX);
+    t.keys(&[keys::DOWN, keys::ENTER, keys::ENTER]); // an lfo on velocity
+    let vel_y = |t: &T| t.screen().iter().position(|r| r.contains(" vel ")).expect("vel row");
+    let cyan = |t: &T| {
+        let mut sc = Screen::default();
+        t.app.render(t.now, &mut sc);
+        let y = vel_y(t);
+        (0..W).filter(|x| sc.cell(*x, y).fg == CYAN | BRIGHT).count()
+    };
+    assert_eq!(cyan(&t), 0, "stopped, cells show what is programmed");
+    t.press(keys::SPACE);
+    t.run_until(16 * 125_000_000 - 1);
+    assert!(cyan(&t) > 0, "moved values show in cyan");
+    let row = &t.screen()[vel_y(&t)];
+    assert!(!row.contains("100100100100"), "the played values replace the programmed 100: {row}");
 }

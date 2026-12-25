@@ -3,7 +3,7 @@
 //! The Pi console uses a 12 x 24 font, so the panel holds (width / 12) x (height / 24) cells
 //! and the engine's 85 x 32 screen fills it. Two views, switched with Ctrl+R: the
 //! panel's pixels one to one, or the panel at its physical size on this PC screen.
-//! Ctrl+Q quits. Glyphs come from the Pi's own console font (pi/seq-terminus24x12.psf).
+//! Ctrl+Q quits. Glyphs come from the Pi's own console font (pi/console-font.psf).
 //! Usage: seq-screen [host[:port]] [--res 1024x768] [--diag 9.7] [--pc-diag 14] [--real]
 
 #[cfg(windows)]
@@ -23,7 +23,7 @@ mod win {
 
     const CELL_W: u32 = 12;
     const CELL_H: u32 = 24;
-    const FONT: &[u8] = include_bytes!("../../../pi/seq-terminus24x12.psf");
+    const FONT: &[u8] = include_bytes!("../../../pi/console-font.psf");
     const WM_DESTROY: u32 = 0x0002;
     const WM_PAINT: u32 = 0x000F;
     const WM_ERASEBKGND: u32 = 0x0014;

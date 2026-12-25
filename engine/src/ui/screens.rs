@@ -487,7 +487,7 @@ impl App {
         let inst = self.project.rig.first().cloned();
         let sent = |mut l: Loop| {
             if let Some(i) = &inst {
-                l.send_to(i);
+                l.send_to(i, false);
             }
             l
         };

@@ -178,8 +178,12 @@ pub struct Sequencer {
     /// After generators, before matrix takes.
     base: Vec<f32>,
     val: Vec<f32>,
+    /// Per voice, lane and step: the value the step played last (for the editor's cells).
+    played: Vec<Option<i16>>,
     // Per voice and generator.
     gens: Vec<GenRun>,
+    /// What each generator added at the last step, in fractions of its lane's span.
+    gen_out: Vec<f32>,
     // Per voice: arpeggiator notes held and its place in them.
     arp: Vec<[i32; ARP_HELD]>,
     arp_n: Vec<u8>,
@@ -221,7 +225,9 @@ impl Sequencer {
             raw: vec![0.0; CELLS],
             base: vec![0.0; CELLS],
             val: vec![0.0; CELLS],
+            played: vec![None; CELLS * STEPS],
             gens: vec![GEN_RUN; VOICES * MAX_GENERATORS],
+            gen_out: vec![0.0; VOICES * MAX_GENERATORS],
             arp: vec![[0; ARP_HELD]; VOICES],
             arp_n: vec![0; VOICES],
             arp_i: vec![0; VOICES],
@@ -268,6 +274,36 @@ impl Sequencer {
     pub fn step_in(&self, pattern: Id) -> Option<u64> {
         let last = self.last?;
         self.track_block.iter().flatten().map(|k| self.timeline.placed[*k as usize]).find(|p| p.pattern == pattern).map(|p| last - p.start)
+    }
+
+    /// The voice slot of voice `vi` of `pattern`, while a block of it plays.
+    fn slot(&self, pattern: Id, vi: usize) -> Option<usize> {
+        let t = (0..MAX_TRACKS).find(|t| self.track_block[*t].is_some_and(|k| self.timeline.placed[k as usize].pattern == pattern))?;
+        (vi < MAX_LOOPS && self.running).then_some(t * MAX_LOOPS + vi)
+    }
+
+    /// The value step `s` of lane `li` played the last time through, while the pattern plays.
+    pub fn played(&self, pattern: Id, vi: usize, li: usize, s: usize) -> Option<i16> {
+        let v = self.slot(pattern, vi)?;
+        (li < MAX_LANES && s < STEPS).then(|| self.played[(v * MAX_LANES + li) * STEPS + s]).flatten()
+    }
+
+    /// A lane's value at the last step, after all actors, while the pattern plays.
+    pub fn lane_now(&self, pattern: Id, vi: usize, li: usize) -> Option<f32> {
+        let v = self.slot(pattern, vi)?;
+        (li < MAX_LANES).then(|| self.val[v * MAX_LANES + li])
+    }
+
+    /// The loop step lane `li` played last, while the pattern plays.
+    pub fn lane_step(&self, pattern: Id, vi: usize, li: usize) -> Option<usize> {
+        let v = self.slot(pattern, vi)?;
+        (li < MAX_LANES && self.fired[v * MAX_LANES + li]).then(|| self.lane_pos[v * MAX_LANES + li] as usize)
+    }
+
+    /// What generator `gi` added at the last step, in fractions of its lane's span.
+    pub fn gen_now(&self, pattern: Id, vi: usize, gi: usize) -> Option<f32> {
+        let v = self.slot(pattern, vi)?;
+        (gi < MAX_GENERATORS).then(|| self.gen_out[v * MAX_GENERATORS + gi])
     }
 
     fn tick_time(&self, tick: u64) -> u64 {
@@ -643,6 +679,7 @@ impl Sequencer {
                 let pulse = self.fired[c];
                 let step_pos = (s % len as u64) as usize;
                 let amount = self.generate(v * MAX_GENERATORS + gi, gn, &part, step_pos, pulse, self.fired_note(v, l), tick, at);
+                self.gen_out[v * MAX_GENERATORS + gi] = if part.on { amount } else { 0.0 };
                 if !part.on {
                     continue;
                 }
@@ -871,6 +908,12 @@ impl Sequencer {
             let delay = if s % 2 == 1 { step_ns * (swing - SWING_MIN as u64) / SWING_MIN as u64 } else { 0 };
             let when = at + delay;
             let ctx = ScCtx { song, pattern, l, g, p, sd: &sd };
+            for li in 0..l.lanes.len().min(MAX_LANES) {
+                let c = v * MAX_LANES + li;
+                if self.fired[c] {
+                    self.played[c * STEPS + self.lane_pos[c] as usize % STEPS] = Some(self.val[c].round().clamp(-32768.0, 32767.0) as i16);
+                }
+            }
             self.sc_writes(t, v, r.item, &ctx);
             self.cc_out(v, l, inst_i as u8, when);
             if !pattern.audible(r, solo) {
@@ -1194,6 +1237,7 @@ impl Sequencer {
     /// A new block on a track: its voices start fresh and its controller writes end.
     fn reset_track(&mut self, t: usize) {
         for v in t * MAX_LOOPS..(t + 1) * MAX_LOOPS {
+            self.played[v * MAX_LANES * STEPS..(v + 1) * MAX_LANES * STEPS].fill(None);
             for c in v * MAX_LANES..(v + 1) * MAX_LANES {
                 self.latched[c] = None;
                 self.last_cc[c] = -1;

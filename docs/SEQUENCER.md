@@ -1,6 +1,6 @@
 # MIDI Sequencer — Design Document
 
-**Version:** 2.82
+**Version:** 2.91
 **Stage:** Build, opened 2026-12-25 (owner: "full build. discussion finished, start building"): Milestone 8, the big rewrite with the full architecture (section 6f); scope approved 2026-12-25, built and deployed 2026-12-25, owner checks pending. Earlier: discussion 2026-12-13 to 2026-12-25 (interface rework, coding rules). Earlier: build 2026-12-13 (Milestone 7: chain timelines, song grid, import folders; built and deployed 2026-12-13, owner checks pending). Earlier: build 2026-12-13 (Milestone 6: hidden IDs, Euclidean editing, adding by browsing; built and deployed 2026-12-13, owner checks pending). Earlier: discussion 2026-12-13, build 2026-12-11 (Milestone 5: inbox items of 2026-12-11 and chain swing, cue marker, key map cleanup, free grid cursor; built and deployed 2026-12-11, owner checks pending). Earlier: discussion 2026-12-11, build 2026-12-10 (Milestone 4: per-project routing with a routing screen and rigs, loop groups with choke, `^`/Esc/Tab rules, then Notes, loop markers, feedback fix), discussion 2026-12-10, build 2026-12-10 (Milestone 3), discussion 2026-12-10, build 2026-12-10 (Milestone 2), discussion 2026-11-18 to 2026-12-10.
 
 ## 1. Big picture
@@ -601,8 +601,8 @@ Known directions:
   A time offset for CCs, for synths that lag, only if a real synth shows the problem.
 - Focus is dropped (owner, 2026-12-25): no element is "in focus" any more.
 - Step programming F-keys (agreed 2026-12-25): F1 On (no presets, step keys toggle), F2 Note
-  (degree or drum sound; `-`/`+` octave), F3 Vel, F4 Len, F5 CC (`-`/`+` mode: lock,
-  constant, latch), F6 Rtch (hits; `-` velocity ramp, `+` pitch ramp), F7 Sys (value and
+  (degree or drum sound; `-`/`+` octave), F3 Vel, F4 Len, F5 Rtch (hits; `-` velocity
+  ramp, `+` pitch ramp), F6 CC (`-`/`+` mode: lock, constant, latch), F7 Sys (value and
   trigger SCs; mode for value SCs), F8–F11 free, F12 properties.
   Built-in presets: Note degrees 1–5, octave −2..+2 (default 0); drum map sounds; Vel 40,
   64, 90, 110, 127; Len ½, 1, 2, 4 steps; CC 0, 32, 64, 96, 127; Rtch 2, 3, 4, 6, 8 hits;
@@ -748,6 +748,20 @@ Known directions:
   (sends and takes); Return opens each as an overlay. Euclid is a driver in the driver list,
   not an editor mode of its own. Properties: name, destination, length, swing, choke, group,
   loop-wide note.
+  Actors (owner, 2026-12-25; replaces the parts in the right slice): drivers, generators,
+  note effects and matrix links are called actors. The editor's left pane splits: lanes in
+  the top two thirds, the actors panel in the lower third. It lists everything acting on
+  the loop, wherever it lives, tagged with its level (loop, group, song): one line per actor
+  with its target and its current value, updating while it plays. `^` in the panel adds a
+  new actor; Return opens one. The right slice keeps only the preset drawer.
+  `^` adds at the editor's level (owner, 2026-12-25): the loop editor adds to the loop, the
+  group editor to the group. Song actors (sd1-sd8, the song matrix) are added on the song
+  screen; in a loop's panel they show tagged "song" and Return opens them there too.
+  Played values (owner, 2026-12-25): while the pattern plays, each step cell shows the value
+  its step played the last time through (after drivers, generators, matrices and locks),
+  updated as the playhead passes. A value an actor moved away from the programmed one shows
+  in its own colour. Stopped, cells show the programmed values. The engine computes a step
+  only when it plays, so values ahead of the playhead cannot be shown.
   Lane settings (agreed 2026-12-25): Return on a lane's label opens its settings as an
   overlay: its own driver list and default value. The value form (absolute `64`, difference `+10`,
   multiplier `*0.75`) is part of each value, for CC and SC alike, presets included (owner,
@@ -1483,6 +1497,33 @@ Rest of the agreed scope, built 2026-12-25 (owner: "build whats left"). Choices 
   loop, voice or group is copied below it, auto-renamed (loop1 -> loop2; a group's voices
   too), and opens in its editor. Mute and solo are not copied.
 
+- Console font (owner, 2026-12-25): Spleen 12x24 (2.3.0, BSD 2-clause) replaces Terminus,
+  which the owner found ugly. pi/make-font.py adds the glyphs Spleen lacks (bars
+  `▁ ▂ ▃ ▅ ▆ ▇`, `≠`) and writes pi/console-font.psf; the Pi loads it, seq-screen draws from
+  it, the font test checks it.
+- Notes built 2026-12-25:
+  - Step cursor: the cell keeps its own colour (a dimmed one shows in white) on the darkest
+    palette colour, blue; menus keep their cyan cursor.
+  - A destination change between a drum and a melodic instrument resets the note default
+    to the new instrument's default (first drum sound, or degree 1).
+  - Empty cells show the lane default, dimmed; written values stay bright. Trigger lanes
+    keep `·` (an empty trigger fires nothing).
+  - F5 Rtch, F6 CC. The F-key order is its own list, separate from the order preset lists
+    are stored in, so existing projects keep their presets.
+- Actors and played values built 2026-12-25 (decided in 2.88-2.90):
+  - The editor's lower third lists the actors. A line reads level, actor and its current
+    value: drivers mark the one in charge and the step it plays, generators show what they
+    add (percent of the lane's span), links show the lane's value. Matrix crossings that feed
+    a take follow it, tagged pattern or song; song drivers a driver uses, tagged song.
+  - In a group editor the group's drivers come first, then each voice's actors tagged with
+    the voice's name.
+  - `^` on the panel: a loop editor offers driver, generator, effect, link; a group editor
+    offers group drivers. Return opens the actor; Backspace deletes it if it lives at the
+    editor's level, else the info line names its level. The right slice holds only presets.
+  - While playing, a step cell shows what it played last; a value actors moved shows in
+    bright cyan. Velocity, length and controllers show clamped to their range, as sent.
+    Stopped, cells show what is programmed. A latched value counts as moved.
+
 Not built, needs design first: undo; the controller buttons other than the encoders,
 start/stop, footswitch 1 and tempo; the user script interpreter (later, as planned).
 
@@ -1512,6 +1553,15 @@ then removed from this list.
   Log timestamps from the first seconds after boot are wrong. Harmless for the music.
 
 ## Changelog
+- 2.91 (2026-12-25): Built the actors panel and played values in step cells.
+- 2.90 (2026-12-25): Step cells show the last played value while playing.
+- 2.89 (2026-12-25): Actors: `^` adds at the editor's level.
+- 2.88 (2026-12-25): Actors: drivers, generators, effects and links move from the right slice to an actors panel in the editor's lower third, everything acting on the loop, tagged by level.
+- 2.87 (2026-12-25): Console font Spleen 12x24 (pi/console-font.psf).
+- 2.86 (2026-12-25): Notes built: step cursor colours, note default on destination change, empty cells show the default, F5 Rtch / F6 CC.
+- 2.85 (2026-12-25): Notes: F5 Rtch, F6 CC.
+- 2.84 (2026-12-25): Notes: every cell shows the value that plays; On stays in the note lane.
+- 2.83 (2026-12-25): Notes: cursor cell colours, note default on drum/melodic destination change, empty cells show the default.
 - 2.82 (2026-12-25): seq-screen draws from the Pi console font; font file uncompressed.
 - 2.81 (2026-12-25): Velocity as eight bar heights; "copy" for loops, voices and groups in the pattern add menu.
 - 2.80 (2026-12-25): Velocity shades `░ ▒ ▓ █` on screen; patched console font with the dark shade.

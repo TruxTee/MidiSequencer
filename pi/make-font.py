@@ -1,15 +1,21 @@
-"""Builds the console font: Terminus 12x24 (Uni2) plus the glyphs Terminus lacks: the dark
-shade U+2593 (the light shade inverted: 25 % lit becomes 75 % lit) and the bars U+2581..2587
-(the lowest 1..7 eighths of the cell lit) for the velocity signs. They take the slots of
-Cyrillic letters the screen never shows.
-Usage: python make-font.py Uni2-Terminus24x12.psf.gz seq-terminus24x12.psf
-The output stays uncompressed: setfont loads it, and seq-screen draws its glyphs."""
+"""Builds the console font from a 12x24 PSF2 font with a unicode table (Terminus Uni2,
+Spleen): adds the glyphs the screen uses but the font lacks, in slots without a character or
+of Cyrillic letters the screen never shows. Glyphs it can make:
+- bars U+2581..2587: the lowest 1..7 eighths of the cell lit (velocity signs);
+- dark shade U+2593: the light shade inverted (25 % lit becomes 75 % lit);
+- not equal U+2260: '=' and '/' laid over each other.
+The output stays uncompressed: setfont loads it, and seq-screen draws its glyphs.
+Usage: python make-font.py SOURCE.psf[u][.gz] OUT.psf
+The Pi uses Spleen 2.3.0 (spleen-12x24.psfu, BSD 2-clause, see spleen-LICENSE):
+    python make-font.py spleen-12x24.psfu console-font.psf"""
 import gzip
 import struct
 import sys
 
 src, dst = sys.argv[1], sys.argv[2]
-d = gzip.open(src).read()
+d = open(src, "rb").read()
+if d[:2] == b"\x1f\x8b":
+    d = gzip.decompress(d)
 magic, _, hs, flags, n, size, h, w = struct.unpack("<8I", d[:32])
 assert magic == 0x864AB572 and flags & 1, "PSF2 with a unicode table"
 glyphs = [bytearray(d[hs + i * size: hs + (i + 1) * size]) for i in range(n)]
@@ -19,31 +25,33 @@ chars = [e.split(b"\xfe")[0].decode("utf-8") for e in table]
 
 row = (w + 7) // 8
 mask = ((1 << w) - 1) << (row * 8 - w)
-light = glyphs[next(i for i, c in enumerate(chars) if "\u2591" in c)]
 
 
-def dark():
-    out = bytearray()
-    for y in range(h):
-        bits = int.from_bytes(light[y * row:(y + 1) * row], "big")
-        out += ((~bits) & mask).to_bytes(row, "big")
-    return out
+def glyph(c):
+    return glyphs[next(i for i, x in enumerate(chars) if c in x)]
 
 
-def bar(k):
-    lit = h * k // 8
-    return b"".join((mask if y >= h - lit else 0).to_bytes(row, "big") for y in range(h))
+def rows(g):
+    return [int.from_bytes(g[y * row:(y + 1) * row], "big") for y in range(h)]
 
 
-new = [("\u2593", dark())] + [(chr(0x2580 + k), bar(k)) for k in range(1, 8)]
-spares = (i for i, c in enumerate(chars) if c and all(0x0400 <= ord(x) <= 0x04FF for x in c))
-for ch, glyph in new:
-    assert not any(ch in c for c in chars), f"font already has U+{ord(ch):04X}"
+def pack(bits):
+    return b"".join((b & mask).to_bytes(row, "big") for b in bits)
+
+
+makers = {chr(0x2580 + k): (lambda k=k: pack([mask if y >= h - h * k // 8 else 0 for y in range(h)])) for k in range(1, 8)}
+makers["\u2593"] = lambda: pack([~b for b in rows(glyph("\u2591"))])
+makers["\u2260"] = lambda: pack([a | b for a, b in zip(rows(glyph("=")), rows(glyph("/")))])
+
+spares = (i for i in [i for i, c in enumerate(chars) if not c] + [i for i, c in enumerate(chars) if c and all(0x0400 <= ord(x) <= 0x04FF for x in c)])
+for ch, make in makers.items():
+    if any(ch in c for c in chars):
+        continue
     i = next(spares)
-    print(f"glyph {i} (U+{ord(chars[i][0]):04X}) is now U+{ord(ch):04X}")
-    glyphs[i] = bytearray(glyph)
+    glyphs[i] = bytearray(make())
     table[i] = ch.encode("utf-8")
+    chars[i] = ch
+    print(f"glyph {i} is now U+{ord(ch):04X}")
 
-out = d[:hs] + b"".join(glyphs) + b"".join(e + b"\xff" for e in table)
 with open(dst, "wb") as f:
-    f.write(out)
+    f.write(d[:hs] + b"".join(glyphs) + b"".join(e + b"\xff" for e in table))

@@ -4,6 +4,7 @@
 //! Return goes deeper, Esc goes back, `^` adds, Backspace deletes or clears, Tab shows more
 //! or less detail, Space plays the level, PgUp/PgDn/Home/End/Del handle cue and loop.
 
+mod actors;
 mod draw;
 mod editor;
 mod fields;

@@ -114,7 +114,10 @@ pub enum Func {
 }
 
 impl Func {
+    /// Storage order: preset lists are kept per function in this order.
     pub const ALL: [Func; 7] = [Func::On, Func::Note, Func::Vel, Func::Len, Func::Cc, Func::Rtch, Func::Sys];
+    /// The F-key row, F1 first. Separate from `ALL`, so moving a key leaves stored presets alone.
+    pub const KEYS: [Func; 7] = [Func::On, Func::Note, Func::Vel, Func::Len, Func::Rtch, Func::Cc, Func::Sys];
 
     pub fn label(self) -> &'static str {
         match self {

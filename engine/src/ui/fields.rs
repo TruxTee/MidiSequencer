@@ -564,11 +564,12 @@ impl App {
     fn set_loop(&mut self, p: Id, r: LoopRef, label: &str, text: &str, n: i32, follow: bool, pick: usize) -> bool {
         let inst = self.project.rig.get(pick).cloned();
         let drums = self.voice_drums(p, r);
+        let was_drums = !drums.is_empty();
         let Some(l) = self.project.patterns.get_mut(p).and_then(|x| x.get_mut(r)) else { return false };
         match label {
             "name" => l.name = clip_name(text),
             "destination" => match &inst {
-                Some(i) => l.send_to(i),
+                Some(i) => l.send_to(i, was_drums),
                 None => l.instrument.clear(),
             },
             "length" => l.length = n as u8,

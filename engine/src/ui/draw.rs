@@ -22,6 +22,9 @@ pub const FG: u8 = WHITE;
 pub const DIM: u8 = BLACK | BRIGHT;
 pub const HI_FG: u8 = BLACK;
 pub const HI_BG: u8 = CYAN;
+/// The cursor on a step cell: the darkest colour of the palette behind the cell's own
+/// colour, so the value stays readable (black on the light cursor read as a hole).
+pub const STEP_CUR_BG: u8 = BLUE;
 pub const PLAY_BG: u8 = GREEN;
 pub const FRAME: u8 = BLUE | BRIGHT;
 
@@ -40,6 +43,11 @@ pub fn vel_sign(v: i32) -> char {
     const ASCII: [char; 8] = ['_', '.', ',', '-', '=', 'o', 'O', '@'];
     let signs = if BARS.iter().all(|c| shown(*c)) { BARS } else { ASCII };
     signs[((v.clamp(1, 127) - 1) / 16) as usize]
+}
+
+/// Colours of a step cell under the step cursor: its own colour, a dimmed one lifted.
+pub fn step_cursor(fg: u8) -> (u8, u8) {
+    (if fg == DIM { FG } else { fg }, STEP_CUR_BG)
 }
 
 /// Cut or pad to exactly `w` characters.
@@ -143,7 +151,7 @@ impl App {
         let editor = matches!(self.view(), View::Loop(..) | View::Group(..));
         for n in 1..=FKEYS {
             let x = (n - 1) * FKEY_SLOT;
-            let func = Func::ALL.get(n - 1).filter(|_| editor);
+            let func = Func::KEYS.get(n - 1).filter(|_| editor);
             let label = match (n, func) {
                 (12, _) if self.open => "props",
                 (_, Some(f)) => f.label(),

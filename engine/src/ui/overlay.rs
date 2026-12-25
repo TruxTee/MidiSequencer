@@ -66,6 +66,7 @@ pub enum Then {
     PartAdd(PartList, usize),
     SongDriverKind(Id, usize),
     MatrixCell(bool, Id, usize, usize),
+    ActorAdd(Id, LoopRef),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -268,6 +269,7 @@ impl App {
             Then::Field(form, i) => self.field_set(form, i, input),
             Then::Store(what) => self.store(what, &text),
             Then::PartAdd(list, at) => self.part_insert(list, at, pick),
+            Then::ActorAdd(p, r) => self.actor_kind(p, r, pick),
             Then::SongDriverKind(s, k) => {
                 let kind = [DriverKind::Step, DriverKind::Euclid, DriverKind::Divider, DriverKind::Remix][pick.min(3)];
                 if let Some(d) = self.project.songs.get_mut(s).and_then(|s| s.drivers.get_mut(k)) {
@@ -651,7 +653,7 @@ impl App {
 
     // ------------------------------------------------------------------ parts
 
-    fn loop_mut(&mut self, p: Id, r: LoopRef) -> Option<&mut Loop> {
+    pub(super) fn loop_mut(&mut self, p: Id, r: LoopRef) -> Option<&mut Loop> {
         self.project.patterns.get_mut(p)?.get_mut(r)
     }
 
@@ -687,7 +689,7 @@ impl App {
         }
     }
 
-    fn part_kinds(list: PartList) -> Vec<&'static str> {
+    pub(super) fn part_kinds(list: PartList) -> Vec<&'static str> {
         match list {
             PartList::Gens(..) => GenKind::ALL.iter().map(|k| k.name()).collect(),
             PartList::Effects(..) => EffectKind::ALL.iter().map(|k| k.name()).collect(),

@@ -59,14 +59,17 @@ impl Loop {
         })
     }
 
-    /// Sends the loop to `inst`. On a drum instrument a note default that plays no sound of
-    /// the map moves to its first sound, so a gate alone never sends a stray note.
-    pub fn send_to(&mut self, inst: &Instrument) {
+    /// Sends the loop to `inst`; `was_drums` tells whether it sent to a drum instrument before.
+    /// A note default that does not fit the new instrument moves to its default (the map's
+    /// first sound, or degree 1), so a gate alone never sends a stray note: on a drum
+    /// instrument a note outside the map, on a melodic one a note that was a drum note.
+    pub fn send_to(&mut self, inst: &Instrument, was_drums: bool) {
         self.instrument = inst.name.clone();
-        let Some(first) = inst.drums.first() else { return };
+        let start = inst.drums.first().map_or(Val::of(1), |d| Val::of(d.note as i16));
         for lane in self.lanes.iter_mut().filter(|x| x.kind == LaneKind::Note) {
-            if !inst.drums.iter().any(|d| d.note as i16 == lane.default.a) {
-                lane.default = Val::of(first.note as i16);
+            let fits = if inst.drums.is_empty() { !was_drums } else { inst.drums.iter().any(|d| d.note as i16 == lane.default.a) };
+            if !fits {
+                lane.default = start;
             }
         }
     }

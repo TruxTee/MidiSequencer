@@ -1,9 +1,9 @@
-//! The Pi console font (pi/seq-terminus24x12.psf) against what the screen draws.
+//! The Pi console font (pi/console-font.psf) against what the screen draws.
 
 use seq_engine::psf::Font;
 use seq_engine::screen::{shown, EXTRA};
 
-const FONT: &[u8] = include_bytes!("../../pi/seq-terminus24x12.psf");
+const FONT: &[u8] = include_bytes!("../../pi/console-font.psf");
 
 #[test]
 fn the_console_font_holds_every_character_the_screen_may_show() {

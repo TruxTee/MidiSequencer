@@ -19,11 +19,15 @@ pub enum ERow {
     Lane(usize, usize),
     /// One velocity row for a voice (collapsed).
     Overview(usize),
+    /// The actors panel's header line, then one row per actor.
+    Actors,
+    Actor(usize),
 }
 
-/// The right slice of a loop and of a group.
-const LOOP_SLICE: [&str; 4] = ["drivers", "generators", "effects", "matrix links"];
-const GROUP_SLICE: [&str; 1] = ["group drivers"];
+/// The right slice: its header line, then the presets.
+const PRESET_ROW0: usize = 1;
+/// Rows of the actors panel, its header included: the lower third.
+const PANEL: usize = BODY / 3;
 /// Width of the lane label column.
 const LABEL: usize = 9;
 const CELL: usize = 3;
@@ -94,14 +98,13 @@ impl App {
             let n = self.voice(vi).map_or(0, |l| l.lanes.len());
             rows.extend((0..n).map(|li| ERow::Lane(vi, li)));
         }
+        rows.push(ERow::Actors);
+        rows.extend((0..self.actors().len()).map(ERow::Actor));
         rows
     }
 
     fn slice_rows(&self) -> Vec<String> {
-        let mut rows: Vec<String> = match self.view() {
-            View::Group(..) => GROUP_SLICE.iter().map(|s| format!(" {s}")).collect(),
-            _ => LOOP_SLICE.iter().map(|s| format!(" {s}")).collect(),
-        };
+        let mut rows = Vec::new();
         let f = self.func;
         let p = &self.project.presets;
         let drums = self.note_drums();
@@ -119,11 +122,6 @@ impl App {
         rows
     }
 
-    /// Index of the first preset row in the right slice.
-    fn preset_row0(&self) -> usize {
-        if matches!(self.view(), View::Group(..)) { GROUP_SLICE.len() + 1 } else { LOOP_SLICE.len() + 1 }
-    }
-
     /// The editor row under the cursor.
     fn erow(&self) -> ERow {
         let c = self.cur();
@@ -132,7 +130,7 @@ impl App {
 
     fn row_voice(row: ERow) -> usize {
         match row {
-            ERow::Title => 0,
+            ERow::Title | ERow::Actors | ERow::Actor(_) => 0,
             ERow::Voice(v) | ERow::Lane(v, _) | ERow::Overview(v) => v,
         }
     }
@@ -159,7 +157,7 @@ impl App {
             Key::Esc => {
                 self.levels.pop();
             }
-            Key::F(n @ 1..=7) => self.fkey(Func::ALL[n as usize - 1]),
+            Key::F(n @ 1..=7) => self.fkey(Func::KEYS[n as usize - 1]),
             Key::Minus | Key::Plus => {
                 if !self.project.presets.axis_key(self.func, key == Key::Plus) {
                     self.say(format!("{} has no further axis", self.func.label()));
@@ -169,17 +167,17 @@ impl App {
             Key::Step(s) => self.step_key(s),
             Key::Enter if c.pane == 1 => self.slice_enter(c.row),
             Key::Enter => self.editor_enter(row, c.col),
-            Key::Add | Key::Back if c.pane == 1 && c.row >= self.preset_row0() && !self.note_drums().is_empty() => {
+            Key::Add | Key::Back if c.pane == 1 && c.row >= PRESET_ROW0 && !self.note_drums().is_empty() => {
                 self.say("drum sounds come from the instrument's drum map");
             }
-            Key::Add if c.pane == 1 && c.row >= self.preset_row0() => {
+            Key::Add if c.pane == 1 && c.row >= PRESET_ROW0 => {
                 let f = self.func;
                 self.overlays.push(Overlay::entry(&format!("new {} preset", f.label()), "", Then::PresetAdd(f)));
             }
             Key::Add => self.editor_add(row),
-            Key::Back if c.pane == 1 && c.row >= self.preset_row0() => {
+            Key::Back if c.pane == 1 && c.row >= PRESET_ROW0 => {
                 let f = self.func;
-                self.project.presets.select(f, c.row - self.preset_row0());
+                self.project.presets.select(f, c.row - PRESET_ROW0);
                 self.project.presets.remove_selected(f);
                 self.dirty = true;
             }
@@ -298,33 +296,26 @@ impl App {
     }
 
     fn slice_enter(&mut self, row: usize) {
-        let group = matches!(self.view(), View::Group(..));
-        if row >= self.preset_row0() {
-            let f = self.func;
-            let i = row - self.preset_row0();
-            self.project.presets.select(f, i);
-            if !self.note_drums().is_empty() {
-                self.dirty = true;
-                return;
-            }
-            let text = self.project.presets.current(f).map(|v| v.text()).unwrap_or_default();
-            self.overlays.push(Overlay::entry(&format!("{} preset", f.label()), &text, Then::PresetEdit(f)));
+        if row < PRESET_ROW0 {
             return;
         }
-        let Some((p, r)) = self.voice_ref(0) else { return };
-        let o = match (group, row) {
-            (true, 0) => Overlay::parts(super::overlay::PartList::GroupDrivers(p, r.item)),
-            (false, 0) => Overlay::parts(super::overlay::PartList::LoopDrivers(p, r)),
-            (false, 1) => Overlay::parts(super::overlay::PartList::Gens(p, r)),
-            (false, 2) => Overlay::parts(super::overlay::PartList::Effects(p, r)),
-            (false, 3) => Overlay::Links { pattern: p, at: r, row: 0 },
-            _ => return,
-        };
-        self.overlays.push(o);
+        let f = self.func;
+        self.project.presets.select(f, row - PRESET_ROW0);
+        if !self.note_drums().is_empty() {
+            self.dirty = true;
+            return;
+        }
+        let text = self.project.presets.current(f).map(|v| v.text()).unwrap_or_default();
+        self.overlays.push(Overlay::entry(&format!("{} preset", f.label()), &text, Then::PresetEdit(f)));
     }
 
     fn editor_enter(&mut self, row: ERow, col: usize) {
         match row {
+            ERow::Actor(k) => {
+                if let Some(a) = self.actors().get(k) {
+                    self.actor_open(&a.clone());
+                }
+            }
             ERow::Title | ERow::Voice(_) if col <= 1 => {
                 let flip = |m: &mut bool, s: &mut bool| if col == 0 { *m = !*m } else { *s = !*s };
                 match (row, self.view()) {
@@ -369,6 +360,7 @@ impl App {
 
     fn editor_add(&mut self, row: ERow) {
         match (row, self.view()) {
+            (ERow::Actors | ERow::Actor(_), _) => self.actor_add(),
             (ERow::Title, View::Group(p, item)) => {
                 let len = self.project.patterns.get(p).map_or(16, |x| x.length);
                 let inst = self.project.rig.first().cloned();
@@ -382,7 +374,7 @@ impl App {
                 }
                 let mut voice = Group::voice(&name, "", len);
                 if let Some(i) = &inst {
-                    voice.send_to(i);
+                    voice.send_to(i, false);
                 }
                 g.voices.insert(0, voice);
                 self.edited();
@@ -400,6 +392,15 @@ impl App {
     }
 
     fn editor_back(&mut self, row: ERow, col: usize) {
+        if let ERow::Actor(k) = row {
+            if let Some(a) = self.actors().get(k).cloned() {
+                self.actor_delete(&a);
+                let n = self.editor_rows().len();
+                let c = self.cur();
+                self.set_cur(Cur { row: c.row.min(n - 1), ..c });
+            }
+            return;
+        }
         let ERow::Lane(vi, li) = row else { return };
         let Some(l) = self.voice_mut(vi) else { return };
         if col == 0 {
@@ -426,7 +427,7 @@ impl App {
                 let Some(g) = self.project.patterns.get_mut(p).and_then(|x| x.group_mut(item)) else { return };
                 super::screens::shift_in(&mut g.voices, vi, up).map(|j| if matches!(row, ERow::Voice(_)) { ERow::Voice(j) } else { ERow::Overview(j) })
             }
-            ERow::Title => None,
+            _ => None,
         };
         if let Some(m) = moved {
             let r = self.editor_rows().iter().position(|x| *x == m);
@@ -498,7 +499,7 @@ impl App {
             View::Group(..) => "group",
             _ => "loop",
         };
-        let (x, y) = self.panes(sc, title, "parts", &self.slice_rows());
+        let (x, y) = self.panes(sc, title, "presets", &self.slice_rows());
         let c = self.cur();
         let play = self.editor_play_step();
         // Step numbers above the cells; the playing step lit.
@@ -507,9 +508,11 @@ impl App {
             sc.text(x + LABEL + s * CELL, y, &format!("{:>2} ", s + 1), if here { BLACK } else { DIM }, if here { PLAY_BG } else { BLACK });
         }
         let rows = self.editor_rows();
-        let h = BODY - 1;
-        let top = scroll(c.row, c.top, h);
-        for (r, row) in rows.iter().enumerate().skip(top).take(h) {
+        // Lanes in the upper two thirds, the actors panel below; each scrolls on its own.
+        let split = rows.iter().position(|r| *r == ERow::Actors).unwrap_or(rows.len());
+        let h = BODY - 1 - PANEL;
+        let top = scroll(c.row.min(split.saturating_sub(1)), c.top, h);
+        for (r, row) in rows.iter().enumerate().take(split).skip(top).take(h) {
             let yy = y + 1 + r - top;
             let hi = |col: usize| c.pane == 0 && c.row == r && c.col == col && self.overlays.is_empty();
             match *row {
@@ -518,10 +521,12 @@ impl App {
                     let Some(l) = self.voice(vi) else { continue };
                     let lane = &l.lanes[li];
                     let drums = self.drums(vi);
+                    let pv = self.voice_ref(vi).and_then(|(p, r)| Some((p, self.pattern_voice(p, r)?)));
                     Self::line(sc, x, yy, LABEL - 1, &format!(" {}", lane.kind.label()), hi(0));
                     for s in 0..STEPS {
-                        let (text, fg) = if s >= l.length as usize { ("   ".to_string(), DIM) } else { cell_text(lane, s, drums) };
-                        let (fg, bg) = if hi(s + 1) { (HI_FG, HI_BG) } else { (fg, BLACK) };
+                        let played = pv.and_then(|(p, v)| self.seq.played(p, v, li, s));
+                        let (text, fg) = if s >= l.length as usize { ("   ".to_string(), DIM) } else { cell_text(lane, s, drums, played) };
+                        let (fg, bg) = if hi(s + 1) { step_cursor(fg) } else { (fg, BLACK) };
                         sc.text(x + LABEL + s * CELL, yy, &text, fg, bg);
                     }
                 }
@@ -530,14 +535,41 @@ impl App {
                     Self::line(sc, x, yy, LABEL - 1, &format!(" {}", l.name), hi(0));
                     for s in 0..STEPS {
                         let ch = if s < l.length as usize { overview_sign(l, s) } else { ' ' };
-                        let (fg, bg) = if hi(s + 1) { (HI_FG, HI_BG) } else { (FG, BLACK) };
+                        let (fg, bg) = if hi(s + 1) { step_cursor(FG) } else { (FG, BLACK) };
                         sc.text(x + LABEL + s * CELL, yy, &format!(" {ch} "), fg, bg);
                     }
                 }
+                ERow::Actors | ERow::Actor(_) => {}
             }
         }
+        self.draw_actors(sc, x, y + 1 + h, split);
         if self.msg.is_empty() {
             sc.text(0, INFO, &fit(&self.cell_info(), W), FG, BLACK);
+        }
+    }
+
+    /// The actors panel: a header line, then `level  actor  value`, the value live in cyan.
+    fn draw_actors(&self, sc: &mut Screen, x: usize, y: usize, split: usize) {
+        let c = self.cur();
+        let w = LEFT_W - 2;
+        let on = |r: usize| c.pane == 0 && c.row == r && self.overlays.is_empty();
+        Self::line(sc, x, y, w, &format!("{:─<w$}", "─ actors "), on(split));
+        let actors = self.actors();
+        if actors.is_empty() {
+            sc.text(x, y + 1, &fit("  none: ^ adds one", w), DIM, BLACK);
+        }
+        let h = PANEL - 1;
+        let top = scroll(c.row.saturating_sub(split + 1), 0, h);
+        const NOW: usize = 14;
+        for (k, a) in actors.iter().enumerate().skip(top).take(h) {
+            let yy = y + 1 + k - top;
+            let text = fit(&format!(" {:<8} {}", fit(&a.level, 8), a.text), w - NOW - 1);
+            let hi = on(split + 1 + k);
+            Self::line(sc, x, yy, w, &format!("{text} {:>NOW$}", fit(&a.now, NOW)), hi);
+            if !hi {
+                sc.text(x + 1, yy, &fit(&a.level, 8), DIM, BLACK);
+                sc.text(x + w - NOW, yy, &format!("{:>NOW$}", fit(&a.now, NOW)), CYAN | BRIGHT, BLACK);
+            }
         }
     }
 
@@ -562,6 +594,9 @@ impl App {
     /// The info line: the cursor cell in full.
     fn cell_info(&self) -> String {
         let c = self.cur();
+        if let ERow::Actor(k) = self.erow() {
+            return self.actors().get(k).map_or(String::new(), |a| format!("{}: {}  {}", a.level, a.text, a.now));
+        }
         let ERow::Lane(vi, li) = self.erow() else { return String::new() };
         let Some(l) = self.voice(vi) else { return String::new() };
         let lane = &l.lanes[li];
@@ -594,13 +629,24 @@ fn lane_span(kind: LaneKind, drums: bool) -> (i32, i32) {
 }
 
 /// Three characters for a step: the value cut to fit, `-` for an off gate, `·` for empty.
-fn cell_text(lane: &Lane, s: usize, drums: &[DrumSound]) -> (String, u8) {
+/// While the pattern plays, `played` is what the step played last: shown in its place, in
+/// cyan where actors moved it off the programmed value.
+fn cell_text(lane: &Lane, s: usize, drums: &[DrumSound], played: Option<i16>) -> (String, u8) {
+    // Output clamps velocity, length and controllers to their range; a degree past 12 is an octave up.
+    let (lo, hi) = lane_span(lane.kind, !drums.is_empty());
+    let played = played.map(|x| if lane.kind == LaneKind::Note { x } else { (x as i32).clamp(lo, hi) as i16 });
+    let show = |mut v: Val, fg: u8| match played {
+        Some(x) if x != v.a => {
+            v.a = x;
+            (v, CYAN | BRIGHT)
+        }
+        _ => (v, fg),
+    };
     if lane.kind == LaneKind::Note {
         if !lane.gate(s) {
             return (" - ".into(), DIM);
         }
-        let v = lane.value(s);
-        let fg = if lane.cell(s).is_some() { YELLOW | BRIGHT } else { FG };
+        let (v, fg) = show(lane.value(s), if lane.cell(s).is_some() { YELLOW | BRIGHT } else { FG });
         if !drums.is_empty() {
             return (fit(&cell_entry_text(lane.kind, &v, drums), CELL), fg);
         }
@@ -612,10 +658,14 @@ fn cell_text(lane: &Lane, s: usize, drums: &[DrumSound]) -> (String, u8) {
         let t = format!("{}{oct}", v.a);
         return (fit(&format!("{t:>2}"), CELL), fg);
     }
-    match lane.cell(s) {
-        Some(v) => (fit(&format!("{:>2}", cell_entry_text(lane.kind, &v, drums)), CELL), YELLOW | BRIGHT),
-        None => (" · ".into(), DIM),
-    }
+    // An empty cell plays the lane default: shown dimmed. A trigger without a cell fires nothing.
+    let (v, fg) = match (lane.cell(s), lane.kind) {
+        (None, LaneKind::Trigger(_)) => return (" · ".into(), DIM),
+        (Some(v), LaneKind::Trigger(_)) => (v, YELLOW | BRIGHT),
+        (Some(v), _) => show(v, YELLOW | BRIGHT),
+        (None, _) => show(lane.default, DIM),
+    };
+    (fit(&format!("{:>2}", cell_entry_text(lane.kind, &v, drums)), CELL), fg)
 }
 
 /// A cell's value as typed: "3" or "3 -1" for notes (a drum voice: the sound's name, or the
